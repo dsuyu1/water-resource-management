@@ -290,6 +290,8 @@ export interface DigitizedSegment {
   diameterIn: number;
   material: string;
   installYear: number | null;
+  /** Z-value derived from attribute data (e.g. elevation or depth field). */
+  elevation: number;
   /** Extraction confidence, 0–1. */
   confidence: number;
   /** Below the auto-accept threshold, or missing attributes. */
@@ -345,6 +347,7 @@ export function buildCandidateSegments(jobId: string, count: number): DigitizedS
       diameterIn: src.diameterIn,
       material: r() > 0.22 ? src.material : MATERIALS[MATERIALS.length - 1],
       installYear: gotYear ? src.installYear : null,
+      elevation: 50 + (r() * 40), // Simulate an elevation value derived from attributes
       confidence,
       needsReview: confidence < 0.85 || !gotYear,
       approved: false,

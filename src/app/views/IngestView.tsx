@@ -828,7 +828,7 @@ function Mock3DDigitizer({ segments, selectedIds }: { segments: DigitizedSegment
                 initial={false}
                 animate={{
                   // the Z extrusion (lifting off the page)
-                  translateZ: is3D ? (s.kind === "potable" ? 60 : 20) : 0,
+                  translateZ: is3D ? s.elevation : 0,
                   opacity: 1
                 }}
                 transition={{ type: "spring", stiffness: 80, damping: 12, delay: i * 0.01 }}
@@ -852,7 +852,7 @@ function Mock3DDigitizer({ segments, selectedIds }: { segments: DigitizedSegment
                     <>
                       <motion.div 
                         initial={{ height: 0 }}
-                        animate={{ height: s.kind === "potable" ? 60 : 20 }}
+                        animate={{ height: s.elevation }}
                         exit={{ height: 0 }}
                         style={{
                           position: "absolute",
@@ -866,7 +866,7 @@ function Mock3DDigitizer({ segments, selectedIds }: { segments: DigitizedSegment
                       />
                       <motion.div 
                         initial={{ height: 0 }}
-                        animate={{ height: s.kind === "potable" ? 60 : 20 }}
+                        animate={{ height: s.elevation }}
                         exit={{ height: 0 }}
                         style={{
                           position: "absolute",
