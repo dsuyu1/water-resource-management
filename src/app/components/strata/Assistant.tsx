@@ -22,7 +22,7 @@ import { PRESSURE_ZONES } from "../../lib/austin";
 import { riskByMeter, runDetectors } from "../../lib/anomaly";
 import { meterDay, rainfallFor, systemDay } from "../../lib/flow";
 import { isOpen, summarise } from "../../lib/alerts";
-import { filterAlerts, filterMeters, roleDef, seesAllZones } from "../../lib/rbac";
+import { filterAlerts, filterMeters, roleDef } from "../../lib/rbac";
 import { gpd, gpm, pct } from "../../lib/format";
 import { useApp } from "../../state/AppState";
 import { bandColor } from "../../lib/severity";
@@ -351,12 +351,15 @@ function answerFor(query: string, app: ReturnType<typeof useApp>): Answer {
  */
 function liveAnswer(query: string, app: ReturnType<typeof useApp>): LiveAnswer | null {
   const q = query.toLowerCase();
-  const { role, asOf, alerts } = app;
-  const meters = filterMeters(role, METERS);
-  const scopedAlerts = filterAlerts(role, alerts);
-  const scopeNote = seesAllZones(role)
+  const { role, scope, asOf, alerts, site } = app;
+  const meters = filterMeters(scope, METERS);
+  const scopedAlerts = filterAlerts(scope, alerts);
+  // Scope is a property of the membership at this site, so the note has to name
+  // the site — "your role covers 3 zones" is meaningless to somebody who holds
+  // a different role two cities over.
+  const scopeNote = scope.allZones
     ? undefined
-    : `Scoped to the ${roleDef(role).zoneIds.length} zones your role covers.`;
+    : `Scoped to the ${scope.zoneIds.length} zones your membership covers at ${site?.name ?? "this site"}.`;
 
   // A specific meter by tag.
   const tagMatch = query.toUpperCase().match(/\b(DMA-[A-Z]+-\d+|FM-\d+|WWF-\d+|LS-\d+)\b/);
@@ -375,7 +378,7 @@ function liveAnswer(query: string, app: ReturnType<typeof useApp>): LiveAnswer |
           ? `${tag} exists but sits outside the zones your role covers.`
           : `No meter is tagged ${tag}.`,
         rows: existsElsewhere
-          ? [{ label: "Your role", value: roleDef(role).name }]
+          ? [{ label: "Your role here", value: roleDef(role).name }]
           : near.length
             ? near.map((t) => ({ label: "Did you mean", value: t }))
             : [{ label: "Meters in scope", value: String(meters.length) }],

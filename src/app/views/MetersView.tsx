@@ -25,9 +25,33 @@ const KIND_LABEL: Record<MeterKind, string> = {
   "lift-station": "Lift station",
 };
 
+export type MeterWithDrawn = Meter & { _isDrawn?: boolean };
+
 export function MetersView() {
-  const { role, asOf, selectedMeterId, selectMeter, setView } = useApp();
-  const scoped = useMemo(() => filterMeters(role, METERS), [role]);
+  const { role, scope, asOf, selectedMeterId, selectMeter, setView, drawnNodes, removeDrawnNode, updateDrawnNode } = useApp();
+  const scoped = useMemo<MeterWithDrawn[]>(() => {
+    const base = filterMeters(scope, METERS);
+    const custom = drawnNodes.filter(n => n.kind === "meter").map(n => {
+      const fallbackName = n.id.slice(0, 8).toUpperCase();
+      return {
+        id: n.id,
+        tag: `MTR-${fallbackName}`,
+        name: n.name || fallbackName,
+        kind: "distribution" as MeterKind,
+        lat: n.latlng[0],
+        lng: n.latlng[1],
+        zoneId: "custom",
+        model: "User Drawn",
+        installYear: new Date().getFullYear(),
+        diameterIn: 0,
+        connections: 0,
+        junction: 0,
+        coverage: 0,
+        _isDrawn: true,
+      };
+    });
+    return [...base, ...custom];
+  }, [role, drawnNodes]);
   const risk = useMemo(() => riskByMeter(asOf), [asOf]);
 
   const [kind, setKind] = useState<MeterKind | "all">("all");
@@ -91,6 +115,20 @@ export function MetersView() {
       render: (m) => {
         const r = meterDay(m.id, asOf).nightRatio;
         return <Mono style={{ fontSize: 11, color: r > 0.34 ? bandColor((r - 0.29) * 45) : "var(--chip-color)" }}>{r.toFixed(2)}</Mono>;
+      },
+    },
+    {
+      key: "psi", header: "Night psi", width: "86px", align: "right",
+      sort: (m) => meterDay(m.id, asOf).nightPsi,
+      render: (m) => {
+        const psi = meterDay(m.id, asOf).nightPsi;
+        if (psi <= 0) return <Label style={{ fontSize: 11 }}>—</Label>;
+        // Tinted only above the minimum service target, where the headroom is.
+        return (
+          <Mono style={{ fontSize: 11, color: psi > 75 ? bandColor((psi - 50) / 5) : "var(--chip-color)" }}>
+            {psi.toFixed(0)}
+          </Mono>
+        );
       },
     },
     {
@@ -164,7 +202,14 @@ export function MetersView() {
 
         {selected && (
           <div style={{ marginTop: 34 }}>
-            <MeterDetail meter={selected} asOf={asOf} onShowOnMap={() => setView("overview")} />
+            <MeterDetail 
+              meter={selected} 
+              asOf={asOf} 
+              onShowOnMap={() => setView("overview")} 
+              isDrawn={selected._isDrawn}
+              onRename={(newName) => updateDrawnNode(selected.id, { name: newName })}
+              onDelete={() => { selectMeter(null); removeDrawnNode(selected.id); }}
+            />
           </div>
         )}
       </div>
@@ -174,7 +219,7 @@ export function MetersView() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-function MeterDetail({ meter, asOf, onShowOnMap }: { meter: Meter; asOf: Date; onShowOnMap: () => void }) {
+function MeterDetail({ meter, asOf, onShowOnMap, isDrawn, onRename, onDelete }: { meter: Meter; asOf: Date; onShowOnMap: () => void; isDrawn?: boolean; onRename?: (name: string) => void; onDelete?: () => void; }) {
   const [span, setSpan] = useState<"14" | "30" | "60">("30");
   const days = Number(span);
   const history = useMemo(() => meterHistory(meter.id, asOf, days), [meter.id, asOf, days]);
@@ -192,11 +237,35 @@ function MeterDetail({ meter, asOf, onShowOnMap }: { meter: Meter; asOf: Date; o
             <Tag>{KIND_LABEL[meter.kind]}</Tag>
             {findings[0] && <SeverityBadge severity={findings[0].severity} label={`${findings[0].score.toFixed(1)} risk`} />}
           </div>
-          <Label style={{ fontSize: 12 }}>
-            {meter.name} · {zone?.name} · {meter.diameterIn}" {meter.model} · installed {meter.installYear}
-          </Label>
+          <div className="flex items-center gap-2">
+            {isDrawn && onRename ? (
+              <input 
+                value={meter.name === meter.id.slice(0, 8).toUpperCase() ? "" : meter.name}
+                placeholder={meter.id.slice(0, 8).toUpperCase()}
+                onChange={(e) => onRename(e.target.value)}
+                className="p-1 border rounded text-xs outline-none"
+                style={{ fontFamily: FONT_LABEL, minWidth: 200, background: "var(--chrome-bg)" }}
+              />
+            ) : (
+              <Label style={{ fontSize: 12 }}>
+                {meter.name}
+              </Label>
+            )}
+            <Label style={{ fontSize: 12 }}>
+               · {zone?.name ?? "Custom Zone"} · {meter.diameterIn}" {meter.model} · installed {meter.installYear}
+            </Label>
+          </div>
         </div>
         <div className="flex items-center" style={{ gap: 10 }}>
+          {isDrawn && onDelete && (
+            <button 
+              className="px-3 py-1.5 text-xs text-white rounded bg-red-500 hover:bg-red-600"
+              onClick={onDelete}
+              style={{ fontFamily: FONT_LABEL }}
+            >
+              Delete from System
+            </button>
+          )}
           <SegmentedToggle
             options={[{ key: "14", label: "14D" }, { key: "30", label: "30D" }, { key: "60", label: "60D" }]}
             value={span}
@@ -217,6 +286,17 @@ function MeterDetail({ meter, asOf, onShowOnMap }: { meter: Meter; asOf: Date; o
           sub="healthy ≈ 0.29"
         />
         <StatTile label="Daily volume" value={gallons(today.totalGallons)} />
+        {today.avgPsi > 0 && (
+          <StatTile
+            label="Night pressure"
+            value={`${today.nightPsi.toFixed(0)} psi`}
+            sub={`avg ${today.avgPsi.toFixed(0)} · min ${today.minPsi.toFixed(0)}`}
+            // Headroom above the minimum service target is leakage: every
+            // defect here loses more than it would at a lower pressure.
+            score={Math.min(10, Math.max(0, (today.nightPsi - 50) / 5))}
+            tip="Pressure peaks overnight when demand stops pulling the mains down, which is why night flow is the sensitive window. Leak flow rises with pressure, so a district well above the minimum service target is losing more through every defect it already has."
+          />
+        )}
         <StatTile
           label="Vs model"
           value={`${today.residualGallons >= 0 ? "+" : ""}${gallons(today.residualGallons)}`}
@@ -355,14 +435,14 @@ function NightRatioChart({ history }: { history: { date: Date; nightRatio: numbe
 }
 
 function exportMeters(meters: Meter[], asOf: Date, risk: Record<string, number>) {
-  const head = ["tag", "name", "kind", "zone", "diameter_in", "model", "install_year", "connections", "avg_gpm", "min_night_gpm", "night_ratio", "risk_score"];
+  const head = ["tag", "name", "kind", "zone", "diameter_in", "model", "install_year", "connections", "avg_gpm", "min_night_gpm", "night_ratio", "avg_psi", "night_psi", "risk_score"];
   const rows = meters.map((m) => {
     const d = meterDay(m.id, asOf);
     return [
       m.tag, `"${m.name}"`, m.kind,
       PRESSURE_ZONES.find((z) => z.id === m.zoneId)?.name ?? "",
       m.diameterIn, `"${m.model}"`, m.installYear, m.connections,
-      d.avgGpm, d.minNightGpm, d.nightRatio, (risk[m.id] ?? 0).toFixed(1),
+      d.avgGpm, d.minNightGpm, d.nightRatio, d.avgPsi, d.nightPsi, (risk[m.id] ?? 0).toFixed(1),
     ].join(",");
   });
   const blob = new Blob([[head.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8" });

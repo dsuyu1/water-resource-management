@@ -4,15 +4,19 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LeftPanel } from "../components/strata/LeftPanel";
-import { DEFAULT_LAYERS, MapPanel, type MapLayers, type Viewport } from "../components/strata/MapPanel";
+import { DEFAULT_LAYERS, type MapLayers, type Viewport } from "../components/strata/mapTypes";
+import { LeafletMapPanel } from "../components/strata/LeafletMapPanel";
 import type { Range } from "../components/strata/TimeBar";
 import type { MapMode } from "../lib/severity";
 import { METERS } from "../lib/network";
-import { filterAlerts, filterMeters } from "../lib/rbac";
+import { can, filterAlerts, filterMeters, roleDef } from "../lib/rbac";
 import { useApp } from "../state/AppState";
-
-const MIN_PANEL_WIDTH = 400;
-const MAX_PANEL_WIDTH = 720;
+import {
+  HAIRLINE, Notice, PageHeader, SectionTitle, SolidButton, StatRow, StatTile,
+} from "../components/strata/Primitives";
+import { ResizablePanelGroup, ResizablePanel as UIResizablePanel, ResizableHandle } from "../components/ui/resizable";
+import { ImperativePanelHandle, Panel as ResizablePanel } from "react-resizable-panels";
+import { PanelLeftOpen, PanelLeftClose } from "lucide-react";
 
 // Map card background stack: dot grid on top, 5 % tint, solid page bg underneath.
 const TINT_LIGHT = "linear-gradient(rgba(0,0,0,0.05), rgba(0,0,0,0.05))";
@@ -29,23 +33,19 @@ interface Props {
 }
 
 export function OverviewView({ viewport, theme, headerH }: Props) {
-  const { role, alerts, asOf, setAsOf, selectedMeterId, selectMeter, setView, jobs } = useApp();
+  const { scope, alerts, asOf, setAsOf, selectedMeterId, selectMeter, setView, jobs, site } = useApp();
 
   const [range, setRange] = useState<Range>("month");
   const [mode, setMode] = useState<MapMode>("risk");
   const [layers, setLayers] = useState<MapLayers>(DEFAULT_LAYERS);
-  const [leftWidth, setLeftWidth] = useState(() =>
-    typeof window === "undefined"
-      ? 480
-      : Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(window.innerWidth * 0.32))),
-  );
   const [panelScrollY, setPanelScrollY] = useState(0);
+  const [isCollapsed, setIsCollapsed] = useState(false);
 
-  const resizing = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const resizablePanelRef = useRef<ImperativePanelHandle>(null);
 
-  const visibleMeters = useMemo(() => filterMeters(role, METERS), [role]);
-  const visibleAlerts = useMemo(() => filterAlerts(role, alerts), [role, alerts]);
+  const visibleMeters = useMemo(() => filterMeters(scope, METERS), [scope]);
+  const visibleAlerts = useMemo(() => filterAlerts(scope, alerts), [scope, alerts]);
   // Show candidates from whichever job is still awaiting review.
   const candidates = useMemo(() => {
     const job = jobs.find((j) => j.stage === "review");
@@ -56,21 +56,18 @@ export function OverviewView({ viewport, theme, headerH }: Props) {
   const isDocked = isStacked && panelScrollY > 60;
   const cardBgImage = theme === "dark" ? `${DOTS_DARK}, ${TINT_DARK}` : `${DOTS_LIGHT}, ${TINT_LIGHT}`;
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!resizing.current) return;
-      setLeftWidth(Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, e.clientX)));
-    };
-    const onUp = () => { resizing.current = false; document.body.style.cursor = ""; };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
-  }, []);
-
-  const panelWidth = viewport === "tablet" ? Math.min(leftWidth, 360) : leftWidth;
+  // A site mid-onboarding has no network imported and no telemetry connected.
+  // Saying so beats rendering an empty map and eight blank panels, which reads
+  // as a broken product rather than an incomplete rollout.
+  //
+  // This sits below every hook on purpose: switching between a connected site
+  // and an onboarding one must not change how many hooks this component runs.
+  if (site && site.telemetry === "onboarding") {
+    return <SiteOnboarding />;
+  }
 
   const map = (
-    <MapPanel
+    <LeafletMapPanel
       date={asOf}
       onChangeDate={setAsOf}
       range={range}
@@ -147,22 +144,28 @@ export function OverviewView({ viewport, theme, headerH }: Props) {
 
   // ── Desktop ────────────────────────────────────────────────────────────────
   return (
-    <div className="flex flex-1 min-h-0">
-      <aside
+    <ResizablePanelGroup direction="horizontal" className="flex flex-1 min-h-0">
+      <ResizablePanel
+        ref={resizablePanelRef}
+        defaultSize={32}
+        minSize={20}
+        maxSize={60}
+        collapsible={true}
+        collapsedSize={0}
+        onCollapse={() => setIsCollapsed(true)}
+        onExpand={() => setIsCollapsed(false)}
         className="min-h-0 strata-scroll"
-        style={{ width: panelWidth, flexShrink: 0, background: "var(--strata-panel)", overflowY: "auto", overflowX: "hidden" }}
+        style={{ flexShrink: 0, background: "var(--strata-panel)", overflowY: "auto", overflowX: "hidden" }}
       >
         {panel}
-      </aside>
+      </ResizablePanel>
 
-      <div
-        className="strata-divider"
-        onMouseDown={() => { resizing.current = true; document.body.style.cursor = "col-resize"; }}
-      />
+      <ResizableHandle withHandle className="w-1.5" />
 
-      <div
+      <UIResizablePanel
+        defaultSize={68}
         style={{
-          flex: 1,
+          position: "relative",
           minWidth: 0,
           margin: "12px 12px 12px 6px",
           borderRadius: 8,
@@ -173,6 +176,100 @@ export function OverviewView({ viewport, theme, headerH }: Props) {
         }}
       >
         {map}
+        <button
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const panel = resizablePanelRef.current;
+            if (panel) {
+              if (panel.isCollapsed()) {
+                panel.expand();
+                setIsCollapsed(false);
+              } else {
+                panel.collapse();
+                setIsCollapsed(true);
+              }
+            }
+          }}
+          className="flex items-center justify-center"
+          style={{
+            position: "absolute",
+            bottom: 24,
+            left: 12,
+            zIndex: 1000,
+            background: "var(--strata-bg)",
+            border: HAIRLINE,
+            borderRadius: 6,
+            width: 32,
+            height: 32,
+            color: "var(--strata-ink)",
+            cursor: "pointer",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.12)"
+          }}
+          aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+        >
+          {isCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+        </button>
+      </UIResizablePanel>
+    </ResizablePanelGroup>
+  );
+}
+
+/**
+ * A site that exists in the tenancy model but has no network imported yet.
+ *
+ * This is what most of a real multi-site rollout looks like at any given
+ * moment, and it is worth showing honestly: the account, the membership and the
+ * permissions are all live here, there is simply nothing to draw until the GIS
+ * import and the telemetry connection land.
+ */
+function SiteOnboarding() {
+  const { site, role, setView } = useApp();
+  if (!site) return null;
+
+  return (
+    <div
+      className="flex flex-col"
+      style={{ flex: 1, minWidth: 0, overflowY: "auto", background: "var(--strata-panel)" }}
+    >
+      <PageHeader
+        title={site.utilityName}
+        subtitle={`${site.name}, ${site.state} — onboarding. Your access is live; the network is not imported yet.`}
+      />
+      <div style={{ padding: "0 28px 56px", maxWidth: 760 }} className="flex flex-col">
+        <div style={{ marginBottom: 26 }}>
+          <StatRow>
+            <StatTile label="Your role here" value={roleDef(role).name} />
+            <StatTile label="Service connections" value={site.connections.toLocaleString()} sub="from the utility's billing system" />
+            <StatTile label="Network" value="Not imported" sub="no pipes, meters or zones yet" />
+            <StatTile label="Telemetry" value="Not connected" sub="no SCADA or AMI feed" />
+          </StatRow>
+        </div>
+
+        <Notice>
+          Nothing from another site is visible here, and nothing from here is visible there.
+          Sites are separate data boundaries even when one account reaches several of them.
+        </Notice>
+
+        <div style={{ marginTop: 20 }} className="flex flex-col">
+          <SectionTitle small>What happens next</SectionTitle>
+          <ol style={{ margin: "14px 0 0", paddingLeft: 20, display: "flex", flexDirection: "column", gap: 10 }}>
+            {[
+              "Import the asset layer — mains, valves, meters and pressure zones — from the utility's GIS.",
+              "Connect the SCADA historian and the AMI meter network so telemetry starts arriving.",
+              "Let the detectors build a baseline; minimum-night-flow analysis needs history before it can say anything.",
+              "Confirm the compliance obligations register against this utility's own filing schedule.",
+            ].map((step) => (
+              <li key={step} style={{ fontSize: 14, lineHeight: "21px", color: "var(--strata-ink)" }}>{step}</li>
+            ))}
+          </ol>
+        </div>
+
+        {can(role, "ingest:upload") && (
+          <div style={{ marginTop: 26 }}>
+            <SolidButton onClick={() => setView("ingest")}>Go to Ingest</SolidButton>
+          </div>
+        )}
       </div>
     </div>
   );

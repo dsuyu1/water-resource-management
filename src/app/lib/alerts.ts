@@ -9,6 +9,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { runDetectors, type DetectorId, type Feature, type Finding } from "./anomaly";
+import { DEFAULT_DETECTOR_CONFIG, type DetectorConfig } from "./detectorConfig";
 import { TODAY, addDays } from "./flow";
 import { SEED_USERS, SEED_ORGANIZATIONS } from "./crm";
 import { METERS_BY_ID, type Meter } from "./network";
@@ -65,6 +66,8 @@ export interface Alert {
   features: Feature[];
   impactGpd: number;
   activity: ActivityEntry[];
+  /** Detector tuning in force when this was raised — blank for manual reports. */
+  configVersion?: string;
 }
 
 export interface Crew {
@@ -161,9 +164,12 @@ const CUSTOMER_REPORTS = [
   { title: "Hydrant weeping", severity: "moderate" as SeverityKey, detail: "Slow weep from the base of the hydrant, reported by a passer-by." },
 ];
 
-export function buildAlerts(asOf: Date = TODAY): Alert[] {
+export function buildAlerts(
+  asOf: Date = TODAY,
+  config: DetectorConfig = DEFAULT_DETECTOR_CONFIG,
+): Alert[] {
   const r = rng("austin-alerts-v1");
-  const findings = runDetectors(asOf);
+  const findings = runDetectors(asOf, config);
   const out: Alert[] = [];
   let seq = 1041;
 
@@ -188,6 +194,7 @@ export function buildAlerts(asOf: Date = TODAY): Alert[] {
       dueAt: new Date(openedAt.getTime() + sev.slaHours * 3600_000),
       features: f.features,
       impactGpd: f.impactGpd,
+      configVersion: f.configVersion,
       activity: [
         { at: openedAt, actor: `${f.detector}`, text: f.headline },
       ],

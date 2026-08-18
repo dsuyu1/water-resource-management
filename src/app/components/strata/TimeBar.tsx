@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Play, Pause } from "lucide-react";
-import type { Viewport } from "./MapPanel";
+import type { Viewport } from "./mapTypes";
 
 /** Granularity the scrubber steps through. */
 export type Range = "day" | "month" | "year";

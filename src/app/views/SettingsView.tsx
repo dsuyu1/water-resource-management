@@ -3,15 +3,17 @@
 
 import { Fragment, useState } from "react";
 import { PRESSURE_ZONES } from "../lib/austin";
-import { ROLES, ROLE_USER, can, seesAllZones, visibleZones, type Permission, type Role } from "../lib/rbac";
+import { ROLES, can, type Permission, type Role } from "../lib/rbac";
 import { CREWS, STAFF } from "../lib/alerts";
-import { TENANT } from "../lib/format";
 import { useApp, type StorageMode } from "../state/AppState";
 import { Select } from "./AlertsView";
 import {
-  DataTable, FONT_LABEL, HAIRLINE, Label, Mono, Notice, PageHeader, SectionTitle,
-  SolidButton, StatRow, StatTile, Tag, type Column,
+  DataTable, FONT_LABEL, HAIRLINE, Label, Modal, Mono, Notice, PageHeader, SectionTitle,
+  SolidButton, StatRow, StatTile, Tag, TextButton, type Column,
 } from "../components/strata/Primitives";
+import {
+  TUNABLE_FIELDS, isDefaultConfig, readTunable, writeTunable,
+} from "../lib/detectorConfig";
 
 const STORAGE_OPTIONS: { mode: StorageMode; name: string; blurb: string; regions: string[] }[] = [
   {
@@ -46,10 +48,17 @@ const STORAGE_OPTIONS: { mode: StorageMode; name: string; blurb: string; regions
 ];
 
 const PERMISSION_GROUPS: { label: string; permissions: Permission[] }[] = [
-  { label: "Views", permissions: ["view:overview", "view:alerts", "view:meters", "view:ingest", "view:settings"] },
+  {
+    label: "Views",
+    permissions: [
+      "view:overview", "view:alerts", "view:meters", "view:ingest",
+      "view:compliance", "view:directory", "view:audit", "view:settings",
+    ],
+  },
   { label: "Triage", permissions: ["alert:triage", "alert:assign", "alert:resolve", "alert:dismiss"] },
   { label: "Data", permissions: ["data:export", "ingest:upload", "ingest:manage-sources"] },
-  { label: "Administration", permissions: ["admin:users", "admin:residency"] },
+  { label: "Compliance", permissions: ["compliance:generate", "compliance:submit"] },
+  { label: "Administration", permissions: ["directory:manage", "admin:detectors", "admin:users", "admin:residency"] },
 ];
 
 const PERMISSION_LABEL: Record<Permission, string> = {
@@ -57,6 +66,9 @@ const PERMISSION_LABEL: Record<Permission, string> = {
   "view:alerts": "Alerts",
   "view:meters": "Meters",
   "view:ingest": "Ingest",
+  "view:compliance": "Compliance",
+  "view:directory": "Directory",
+  "view:audit": "Audit trail",
   "view:settings": "Settings",
   "alert:triage": "Triage",
   "alert:assign": "Assign crew",
@@ -65,12 +77,16 @@ const PERMISSION_LABEL: Record<Permission, string> = {
   "data:export": "Export",
   "ingest:upload": "Upload",
   "ingest:manage-sources": "Manage sources",
+  "compliance:generate": "Generate returns",
+  "compliance:submit": "File returns",
+  "directory:manage": "Manage directory",
+  "admin:detectors": "Tune detectors",
   "admin:users": "Users",
   "admin:residency": "Data residency",
 };
 
 export function SettingsView() {
-  const { role, storage, setStorage } = useApp();
+  const { role, storage, setStorage, site, user, availableSites } = useApp();
   const mayEditResidency = can(role, "admin:residency");
   const [pendingMode, setPendingMode] = useState<StorageMode | null>(null);
 
@@ -80,7 +96,7 @@ export function SettingsView() {
     <div style={{ padding: "0 0 56px" }}>
       <PageHeader
         title="Settings"
-        subtitle={`${TENANT} tenant. Storage policy applies to every ingested reading; role permissions apply everywhere in the app.`}
+        subtitle={`${site?.utilityName ?? "This site"} — storage policy applies to every reading ingested here. Role permissions are the same at every site; what changes is the membership that grants them.`}
       />
 
       <div style={{ padding: "0 28px" }}>
@@ -179,6 +195,9 @@ export function SettingsView() {
           )}
         </section>
 
+        {/* ── Detector tuning ────────────────────────────────────────────── */}
+        <DetectorTuning />
+
         {/* ── Roles & permissions ────────────────────────────────────────── */}
         <section style={{ padding: "40px 0", borderBottom: HAIRLINE }}>
           <SectionTitle>Roles &amp; permissions</SectionTitle>
@@ -223,18 +242,7 @@ export function SettingsView() {
                     ))}
                   </Fragment>
                 ))}
-                <tr>
-                  <td style={{ ...bodyCell, paddingTop: 18 }}>
-                    <Label style={{ fontSize: 11, color: "var(--strata-ink)" }}>Zone scope</Label>
-                  </td>
-                  {ROLES.map((r) => (
-                    <td key={r.key} style={{ ...bodyCell, textAlign: "center", paddingTop: 18 }}>
-                      <Mono style={{ fontSize: 11, color: "var(--chip-color)" }}>
-                        {seesAllZones(r.key) ? `all ${PRESSURE_ZONES.length}` : `${visibleZones(r.key).length} zones`}
-                      </Mono>
-                    </td>
-                  ))}
-                </tr>
+
               </tbody>
             </table>
           </div>
@@ -271,9 +279,13 @@ export function SettingsView() {
         <section style={{ paddingTop: 40 }}>
           <SectionTitle>Session</SectionTitle>
           <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 20, marginTop: 20 }}>
-            <StatTile label="Signed in as" value={ROLE_USER[role].name} sub={ROLE_USER[role].org} />
-            <StatTile label="Role" value={ROLES.find((r) => r.key === role)!.name} sub={`${ROLES.find((r) => r.key === role)!.permissions.length} permissions`} />
-            <StatTile label="Tenant" value={TENANT} sub="single-tenant deployment" />
+            <StatTile label="Signed in as" value={user.name} sub={user.org} />
+            <StatTile label="Role here" value={ROLES.find((r) => r.key === role)!.name} sub={`${ROLES.find((r) => r.key === role)!.permissions.length} permissions`} />
+            <StatTile
+              label="Site"
+              value={site?.utilityName ?? "—"}
+              sub={availableSites.length > 1 ? `${availableSites.length} sites on this account` : "1 site on this account"}
+            />
             <StatTile label="Build" value="0.1.0" sub="demo dataset, no live sources" />
           </div>
         </section>
@@ -325,6 +337,139 @@ const crewColumns: Column<(typeof CREWS)[number]>[] = [
   },
   { key: "jobs", header: "Open jobs", align: "right", render: (c) => <Mono style={{ fontSize: 11 }}>{c.openJobs}</Mono>, sort: (c) => c.openJobs },
 ];
+
+/**
+ * Detector tuning.
+ *
+ * These were literals in anomaly.ts, which made a second utility a code change
+ * and made an eighteen-month-old score unexplainable. The version string under
+ * the heading is derived from the values themselves, and it is stamped onto
+ * every finding — so "why did this fire" stays answerable after the tuning has
+ * moved on.
+ */
+function DetectorTuning() {
+  const {
+    role, detectorConfig, setDetectorConfig, resetDetectorConfig,
+    detectorVersion, rebuildDetectorQueue,
+  } = useApp();
+  const mayEdit = can(role, "admin:detectors");
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const isDefault = isDefaultConfig(detectorConfig);
+
+  return (
+    <section style={{ padding: "40px 0", borderBottom: HAIRLINE }}>
+      <div className="flex items-start justify-between flex-wrap" style={{ gap: 12 }}>
+        <div>
+          <SectionTitle>Detector tuning</SectionTitle>
+          <div style={{ marginTop: 8, maxWidth: 680 }}>
+            <Label style={{ fontSize: 12, lineHeight: "18px" }}>
+              Thresholds decide whether a crew is dispatched, and one utility's normal night flow is
+              another's leak. Every finding carries the configuration version that produced it.
+            </Label>
+          </div>
+        </div>
+        <div className="flex items-center" style={{ gap: 10 }}>
+          <Mono style={{ fontSize: 11, color: "var(--chip-color)" }}>{detectorVersion}</Mono>
+          {isDefault
+            ? <Tag tone="var(--chip-color)">Defaults</Tag>
+            : <Tag tone="#F0A02E">Tuned</Tag>}
+        </div>
+      </div>
+
+      <div
+        className="grid"
+        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 24, marginTop: 28 }}
+      >
+        {TUNABLE_FIELDS.map((field) => {
+          const value = readTunable(detectorConfig, field);
+          const display = field.asPercent
+            ? `${(value * 100).toFixed(1)}%`
+            : value >= 1000 ? value.toLocaleString() : String(value);
+          const inputId = `tune-${field.path.join("-")}`;
+          return (
+            <div key={inputId} className="flex flex-col" style={{ gap: 8 }}>
+              <div className="flex items-center justify-between" style={{ gap: 8 }}>
+                <label
+                  htmlFor={inputId}
+                  style={{ fontFamily: FONT_LABEL, fontSize: 12, color: "var(--strata-ink)" }}
+                >
+                  {field.label}
+                </label>
+                <Mono style={{ fontVariantNumeric: "tabular-nums" }}>{display}</Mono>
+              </div>
+              <input
+                id={inputId}
+                type="range"
+                min={field.min}
+                max={field.max}
+                step={field.step}
+                value={value}
+                disabled={!mayEdit}
+                aria-describedby={`${inputId}-help`}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setDetectorConfig(writeTunable(detectorConfig, field, next), {
+                    field: field.label,
+                    before: String(value),
+                    after: String(next),
+                  });
+                }}
+                style={{ width: "100%", accentColor: "var(--strata-ink)", cursor: mayEdit ? "pointer" : "default" }}
+              />
+              <Label id={`${inputId}-help`} style={{ fontSize: 11, lineHeight: "16px" }}>
+                {field.help}
+              </Label>
+            </div>
+          );
+        })}
+      </div>
+
+      {mayEdit && (
+        <div className="flex items-center justify-between flex-wrap" style={{ gap: 12, marginTop: 28 }}>
+          <Label style={{ fontSize: 11 }}>
+            Retuning changes what the detectors report from now on. Tickets already raised keep the
+            score and the configuration version they were raised under.
+          </Label>
+          <div className="flex items-center" style={{ gap: 12 }}>
+            <TextButton onClick={resetDetectorConfig} disabled={isDefault}>Reset to defaults</TextButton>
+            <SolidButton tone="quiet" onClick={() => setConfirmRebuild(true)}>Rebuild detector queue</SolidButton>
+          </div>
+        </div>
+      )}
+
+      {!mayEdit && (
+        <div style={{ marginTop: 20 }}>
+          <Notice>Only the Utility Administrator role can retune the detectors.</Notice>
+        </div>
+      )}
+
+      {confirmRebuild && (
+        <Modal
+          title="Rebuild the detector queue?"
+          subtitle="Re-runs every detector at the current configuration"
+          onClose={() => setConfirmRebuild(false)}
+        >
+          <div className="flex flex-col" style={{ gap: 20 }}>
+            <span style={{ fontSize: 14, lineHeight: "21px", color: "var(--strata-ink)" }}>
+              Detector-raised tickets are replaced with a fresh run at{" "}
+              <Mono>{detectorVersion}</Mono>. Any triage work on those tickets is discarded.
+            </span>
+            <Notice>
+              Customer-reported tickets are not touched — those are somebody's phone call, not a
+              model output, and retuning has nothing to say about them.
+            </Notice>
+            <div className="flex justify-end" style={{ gap: 12 }}>
+              <TextButton onClick={() => setConfirmRebuild(false)}>Cancel</TextButton>
+              <SolidButton onClick={() => { rebuildDetectorQueue(); setConfirmRebuild(false); }}>
+                Rebuild queue
+              </SolidButton>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </section>
+  );
+}
 
 function Toggle({
   label, checked, onChange, disabled,

@@ -3,7 +3,7 @@
  * onto real district boundaries — never interpolated across open ground, since
  * a distribution system holds no water outside its own mains.
  */
-export type MapMode = "risk" | "flow" | "age" | "district";
+export type MapMode = "risk" | "flow" | "age" | "district" | "pressure";
 
 /** Risk scores run 0–10 everywhere in the app. */
 export const RISK_MAX = 10;

@@ -12,6 +12,7 @@
 // unchanged, as long as MeterDay / MeterHour keep their shape.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { PRESSURE_ZONES, elevationFt, zoneFor } from "./austin";
 import { METERS, METERS_BY_ID, type Meter } from "./network";
 import { noise, rng } from "./rand";
 import { intensityAt, stormCells, type StormCell } from "./weather";
@@ -264,6 +265,112 @@ export function baseGpm(m: Meter): number {
   return (m.connections * gpcd) / 1440;
 }
 
+// ─── Pressure ────────────────────────────────────────────────────────────────
+//
+// Pressure matters more than it first appears. Leakage is pressure-driven: flow
+// through a defect goes with pressure to the power N1, which for a mixed
+// network sits near 1.0 — so a district held at 88 psi genuinely loses more
+// water than one at 58 psi through identical pipe. Comparing their night flows
+// without accounting for that penalises the high-pressure district for its
+// operating point rather than its condition.
+//
+// It also compounds: head loss through the mains rises with the square of flow,
+// so pressure is *highest* in the small hours when demand is lowest — exactly
+// when minimum night flow is measured. Night leakage therefore runs above the
+// daily average for reasons that have nothing to do with a defect.
+
+/** Feet of head per psi, for water at ordinary temperatures. */
+const FT_PER_PSI = 2.31;
+
+/**
+ * Pressure sag at peak demand, psi. Head loss through the distribution mains
+ * scales with the square of flow, so this is applied against the normalised
+ * diurnal curve rather than linearly.
+ */
+const PEAK_SAG_PSI = 14;
+
+/** Elevation the zone's nominal pressure is quoted at — its centroid. */
+const ZONE_REF_ELEV: Record<string, number> = Object.fromEntries(
+  PRESSURE_ZONES.map((z) => [z.id, elevationFt(z.lat, z.lng)]),
+);
+
+/**
+ * How much of the raw elevation head survives into the delivered pressure.
+ *
+ * Taken literally, elevation would swing pressure by 80 psi across a zone here,
+ * because these zones are assigned geographically while real pressure zones are
+ * *elevation bands* — keeping delivered pressure inside a workable range is the
+ * entire reason a utility draws them. A real system layers pressure-reducing
+ * valves and booster pumps on top, so what a meter actually sees is the
+ * residual the management does not remove. This damps the raw head to that
+ * residual rather than pretending the zones are managed perfectly.
+ */
+const ELEVATION_PASSTHROUGH = 0.35;
+
+/** Operating envelope a distribution system is held inside, PSI. */
+const MIN_SERVICE_PSI = 38;
+const MAX_SERVICE_PSI = 105;
+
+/** Static pressure at a meter with no demand — the hydraulic grade line. */
+export function staticPsi(m: Meter): number {
+  const zone = zoneFor(m.lat, m.lng);
+  const ref = ZONE_REF_ELEV[zone.id] ?? elevationFt(zone.lat, zone.lng);
+  // Ground higher than the zone reference costs head; lower gains it.
+  const rise = elevationFt(m.lat, m.lng) - ref;
+  const raw = zone.nominalPsi - (rise / FT_PER_PSI) * ELEVATION_PASSTHROUGH;
+  return Math.min(MAX_SERVICE_PSI, Math.max(MIN_SERVICE_PSI, raw));
+}
+
+/**
+ * Pressure at a meter for one hour, psi.
+ *
+ * A burst pulls pressure down locally — that drop alongside a flow rise is what
+ * separates a main break from a demand surge, which raises flow and lowers
+ * pressure far less.
+ */
+function pressureAt(m: Meter, date: Date, hour: number, faultDropPsi: number): number {
+  const shape = diurnal(hour, false); // ~1 at mean demand, higher at peaks
+  // Quadratic in flow, referenced to mean demand so the daily mean sag is modest.
+  const sag = PEAK_SAG_PSI * (shape * shape - 1) * 0.5;
+  const jitter = (noise(`p-${m.id}-${dayKey(date)}-${hour}`) - 0.5) * 1.6;
+  // A burst can pull a district below normal service pressure — that is what a
+  // low-pressure complaint is — but not below zero.
+  return Math.max(5, staticPsi(m) - sag - faultDropPsi + jitter);
+}
+
+/**
+ * Leakage exponent from the FAVAD relationship: leak flow ∝ pressure^N1.
+ * Round holes in rigid pipe sit near 0.5, longitudinal splits in flexible pipe
+ * near 1.5; a mixed distribution network is conventionally taken near 1.0.
+ */
+export const LEAK_EXPONENT_N1 = 1.15;
+
+/** Reference pressure that pressure-corrected figures are expressed at, psi. */
+export const REFERENCE_PSI = 70;
+
+/**
+ * Scale a leakage figure measured at `psi` to what it would be at the reference
+ * pressure, so two districts held at different pressures can be compared on
+ * condition rather than on operating point.
+ */
+export function normaliseToReferencePressure(value: number, psi: number): number {
+  if (psi <= 0) return value;
+  return value * Math.pow(REFERENCE_PSI / psi, LEAK_EXPONENT_N1);
+}
+
+/**
+ * Leakage remaining after a pressure reduction, as a share of the original.
+ *
+ * The same FAVAD relationship read the other way round, and the reason pressure
+ * management is a leakage-reduction programme in its own right: dropping night
+ * pressure reduces what every existing defect loses, without repairing any of
+ * them. Utilities buy this — it is usually the cheapest megalitre available.
+ */
+export function leakageAfterPressureChange(fromPsi: number, toPsi: number): number {
+  if (fromPsi <= 0 || toPsi <= 0) return 1;
+  return Math.pow(toPsi / fromPsi, LEAK_EXPONENT_N1);
+}
+
 // ─── Faults ──────────────────────────────────────────────────────────────────
 
 export type FaultKind = "leak" | "burst" | "excess-inflow" | "sensor-drift" | "sensor-stuck";
@@ -356,6 +463,8 @@ export interface MeterHour {
   expected: number;
   /** Rainfall in this hour, in/hr. */
   rainIn: number;
+  /** Line pressure at the meter, PSI. Zero on the wastewater side. */
+  pressurePsi: number;
 }
 
 export function meterHours(meterId: string, date: Date): MeterHour[] {
@@ -384,18 +493,30 @@ function buildMeterHours(meterId: string, date: Date): MeterHour[] {
     const jitter = 1 + (noise(`n-${meterId}-${key}-${h}`) - 0.5) * 0.06;
     const expected = base * shape * season * week * jitter;
 
+    // Pressure with no fault applied. Used to size the leak, which keeps the
+    // relationship one-directional: pressure drives leak flow, and the leak's
+    // own local drawdown is applied afterwards to what the meter reports.
+    const cleanPsi = sewer ? 0 : pressureAt(m, date, h, 0);
+    // Leak flow follows pressure — Q ∝ P^N1 — so the same defect loses more
+    // water in a high-pressure district, and more at 03:00 than at 18:00 when
+    // demand has pulled the mains down. That second effect is why minimum night
+    // flow is the sensitive window, and why pressure management reduces
+    // leakage without repairing anything.
+    const leakPressureFactor = sewer ? 1 : Math.pow(cleanPsi / REFERENCE_PSI, LEAK_EXPONENT_N1);
+
     let observed = expected;
     if (fault && date >= fault.onset) {
       const daysIn = daysBetween(fault.onset, date);
       switch (fault.kind) {
         case "leak":
-          // A leak is a constant loss — it does not follow the demand curve,
-          // which is exactly why it shows up hardest at 3 a.m.
-          observed = expected + fault.magnitude * Math.min(1, 0.35 + daysIn / 22);
+          // A leak does not follow the demand curve, which is exactly why it
+          // shows up hardest at 3 a.m. — the loss is steady while consumption
+          // collapses, and the rising night pressure makes it steadier still.
+          observed = expected + fault.magnitude * Math.min(1, 0.35 + daysIn / 22) * leakPressureFactor;
           break;
         case "burst":
-          // Bursts open fast and stay open.
-          observed = expected + fault.magnitude * Math.min(1, 0.15 + daysIn / 3);
+          // Bursts open fast and stay open, and are pressure-driven the same way.
+          observed = expected + fault.magnitude * Math.min(1, 0.15 + daysIn / 3) * leakPressureFactor;
           break;
         case "excess-inflow": {
           // Rain gets into the sewer through bad joints and illicit connections.
@@ -417,10 +538,18 @@ function buildMeterHours(meterId: string, date: Date): MeterHour[] {
           break;
       }
     }
+    // A burst pulls the local main down; a slow weep barely moves it. Scaled
+    // against the district's own throughput so the drop means the same thing on
+    // a trunk main as on a branch.
+    const dropPsi = fault && date >= fault.onset && (fault.kind === "leak" || fault.kind === "burst")
+      ? Math.min(18, (fault.magnitude / Math.max(1, base)) * (fault.kind === "burst" ? 26 : 9))
+      : 0;
+
     out.push({
       hour: h,
       observed: Math.max(0, Math.round(observed * 10) / 10),
       expected: Math.max(0, Math.round(expected * 10) / 10),
+      pressurePsi: sewer ? 0 : Math.round(Math.max(5, cleanPsi - dropPsi) * 10) / 10,
       // Rain over this meter, not the city average — the equivalent of reading
       // the gauge nearest the basin.
       rainIn: Math.round(rainAtPoint(date, h, m.lat, m.lng) * 1000) / 1000,
@@ -448,6 +577,16 @@ export interface MeterDay {
   rainIn: number;
   /** Rainfall over this meter specifically, inches — what its basin actually got. */
   localRainIn: number;
+  /** Mean line pressure across the day, PSI. Zero on the wastewater side. */
+  avgPsi: number;
+  /**
+   * Mean pressure across the 02:00–04:00 window, PSI. Higher than the daily
+   * average because demand is lowest then, which is why night leakage runs
+   * above the daily rate.
+   */
+  nightPsi: number;
+  /** Lowest pressure seen, PSI — the number a customer complaint is about. */
+  minPsi: number;
 }
 
 export function meterDay(meterId: string, date: Date): MeterDay {
@@ -462,6 +601,7 @@ export function meterDay(meterId: string, date: Date): MeterDay {
 function buildMeterDay(meterId: string, date: Date): MeterDay {
   const hours = meterHours(meterId, date);
   let total = 0, expected = 0, peak = 0, night = Infinity, localRain = 0;
+  let psiSum = 0, nightPsiSum = 0, nightPsiCount = 0, minPsi = Infinity;
   for (const h of hours) {
     total += h.observed * 60;
     expected += h.expected * 60;
@@ -469,6 +609,10 @@ function buildMeterDay(meterId: string, date: Date): MeterDay {
     localRain += h.rainIn;
     if (h.observed > peak) peak = h.observed;
     if (h.hour >= 2 && h.hour <= 4 && h.observed < night) night = h.observed;
+    psiSum += h.pressurePsi;
+    if (h.pressurePsi > 0 && h.pressurePsi < minPsi) minPsi = h.pressurePsi;
+    // Same window minimum night flow is taken over, so the two line up.
+    if (h.hour >= 2 && h.hour <= 4) { nightPsiSum += h.pressurePsi; nightPsiCount++; }
   }
   const avg = total / 60 / 24;
   return {
@@ -483,6 +627,9 @@ function buildMeterDay(meterId: string, date: Date): MeterDay {
     residualGallons: Math.round(total - expected),
     rainIn: rainfallFor(date).inches,
     localRainIn: round2(localRain),
+    avgPsi: round1(psiSum / 24),
+    nightPsi: round1(nightPsiCount ? nightPsiSum / nightPsiCount : 0),
+    minPsi: round1(minPsi === Infinity ? 0 : minPsi),
   };
 }
 
@@ -535,7 +682,13 @@ export function systemDay(date: Date): SystemDay {
   // roughly 120–150 MGD across a hot summer.
   const SCALE = 1.15;
   const produced = (potableObs * SCALE) / 1e6;
-  const billed = (potableExp * SCALE * 0.925) / 1e6; // billing never captures everything
+  // What the billing system actually captures. The gap covers everything a
+  // water audit decomposes separately — unbilled authorised use, apparent
+  // losses and real losses — so this is deliberately a single crude capture
+  // rate here, and lib/compliance.ts splits it into components. Large US
+  // utilities typically bill 84–90 % of what they put into supply.
+  const BILLING_CAPTURE = 0.885;
+  const billed = (potableExp * SCALE * BILLING_CAPTURE) / 1e6;
 
   return {
     date,

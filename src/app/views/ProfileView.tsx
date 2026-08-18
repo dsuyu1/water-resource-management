@@ -1,20 +1,26 @@
 import { useApp } from "../state/AppState";
-import { PageHeader, SectionTitle, Label, HAIRLINE, FONT_LABEL } from "../components/strata/Primitives";
-import { roleDef, seesAllZones, visibleZones } from "../lib/rbac";
-import { Shield, Key, Users } from "lucide-react";
+import {
+  PageHeader, SectionTitle, Label, Notice, SolidButton, HAIRLINE, FONT_LABEL,
+} from "../components/strata/Primitives";
+import { roleDef } from "../lib/rbac";
+import { SSO_PROVIDER_LABEL, organizationById, siteById } from "../lib/tenancy";
+import { Shield, Key, Users, MapPin } from "lucide-react";
 
 export function ProfileView() {
-  const { user, role, crmUsers, crmOrgs } = useApp();
-  const def = roleDef(role as any);
-  const me = crmUsers.find(u => u.name === user.name);
+  const { user, role, scope, principal, session, site, signOut } = useApp();
+  const def = roleDef(role);
+  const org = principal ? organizationById(principal.organizationId) : undefined;
 
-  const zones = seesAllZones(role as any) ? "All pressure zones" : `${visibleZones(role as any).length} zones (${visibleZones(role as any).join(", ")})`;
+  const zones = scope.allZones
+    ? "All pressure zones at this site"
+    : `${scope.zoneIds.length} zones (${scope.zoneIds.join(", ")})`;
 
   return (
     <div className="flex flex-col w-full h-full max-w-4xl mx-auto px-6 py-8" style={{ gap: 40 }}>
-      <PageHeader 
-        title="My Profile" 
-        subtitle="Manage your account, groups, and application permissions." 
+      <PageHeader
+        title="My Profile"
+        subtitle="Your account, the sites it reaches, and the permissions each membership grants."
+        right={<SolidButton tone="quiet" onClick={signOut}>Sign out</SolidButton>}
       />
 
       <div className="flex flex-col" style={{ gap: 32 }}>
@@ -26,35 +32,96 @@ export function ProfileView() {
           </div>
           <div className="flex flex-col" style={{ gap: 4 }}>
             <span style={{ fontSize: 28, fontWeight: 600, color: "var(--strata-ink)" }}>{user.name}</span>
-            <span style={{ fontSize: 16, color: "var(--chip-color-strong)" }}>{me?.email ?? `${user.name.replace(" ", ".").toLowerCase()}@austinwater.gov`}</span>
-            <span style={{ fontSize: 14, color: "var(--chip-color)", marginTop: 4 }}>{def.name} • {def.org}</span>
+            <span style={{ fontSize: 16, color: "var(--chip-color-strong)" }}>{principal?.email ?? "—"}</span>
+            <span style={{ fontSize: 14, color: "var(--chip-color)", marginTop: 4 }}>
+              {principal?.jobTitle} · {org?.name}
+            </span>
           </div>
         </div>
 
-        {/* Entra ID Details */}
+        {/* Sites — the multi-site model made concrete */}
         <div className="flex flex-col" style={{ gap: 16 }}>
-          <SectionTitle>Microsoft Entra ID</SectionTitle>
+          <SectionTitle>Site access</SectionTitle>
+          <Label style={{ fontSize: 12, lineHeight: "18px" }}>
+            One account, one sign-in. Role and zone scope are properties of each membership, not
+            of you — which is why the same person can be an analyst at one utility and a
+            contractor at another.
+          </Label>
+          <div className="flex flex-col" style={{ border: HAIRLINE, borderRadius: 8, overflow: "hidden" }}>
+            {(principal?.memberships ?? []).map((m, i, arr) => {
+              const s = siteById(m.siteId);
+              const active = m.siteId === site?.id;
+              return (
+                <div
+                  key={m.siteId}
+                  className="flex items-center justify-between"
+                  style={{
+                    padding: "16px 20px",
+                    background: active ? "var(--chrome-bg)" : "var(--strata-panel)",
+                    borderBottom: i === arr.length - 1 ? "none" : HAIRLINE,
+                    gap: 16,
+                  }}
+                >
+                  <div className="flex items-center" style={{ gap: 16, minWidth: 0 }}>
+                    <div style={{ background: "var(--chrome-bg)", padding: 8, borderRadius: "50%", color: "var(--chip-color-strong)" }}>
+                      <MapPin size={16} />
+                    </div>
+                    <div className="flex flex-col" style={{ gap: 4, minWidth: 0 }}>
+                      <span style={{ fontFamily: FONT_LABEL, fontSize: 14, fontWeight: 500, color: "var(--strata-ink)" }}>
+                        {s?.utilityName ?? m.siteId}
+                        {active && <span style={{ color: "var(--chip-color)", fontWeight: 400 }}> · viewing</span>}
+                      </span>
+                      <span style={{ fontSize: 13, color: "var(--chip-color)" }}>
+                        {roleDef(m.role).name}
+                        {" · "}
+                        {m.zoneIds.length === 0 ? "all zones" : `${m.zoneIds.length} zones`}
+                        {s?.telemetry === "onboarding" && " · telemetry not connected"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Identity provider */}
+        <div className="flex flex-col" style={{ gap: 16 }}>
+          <SectionTitle>Identity provider</SectionTitle>
+          <Notice tone="warn">
+            Simulated. Domain routing and the role mapping below are real logic, but no identity
+            provider was contacted and no credential was verified for this session.
+          </Notice>
           <div className="grid grid-cols-2" style={{ gap: 16 }}>
             <div className="flex flex-col" style={{ gap: 8, background: "var(--chrome-bg)", padding: "16px 20px", borderRadius: 8, border: HAIRLINE }}>
               <div className="flex items-center" style={{ gap: 8, color: "var(--chip-color-strong)" }}>
                 <Key size={16} />
-                <Label>Tenant ID</Label>
+                <Label>Authenticated against</Label>
               </div>
-              <span style={{ fontFamily: "Geist Mono, monospace", fontSize: 14, color: "var(--strata-ink)" }}>austinwater.onmicrosoft.com</span>
+              <span style={{ fontFamily: "Geist Mono, monospace", fontSize: 13, color: "var(--strata-ink)" }}>
+                {org?.sso ? SSO_PROVIDER_LABEL[org.sso.provider] : "Password"}
+              </span>
+              <Label style={{ fontSize: 11 }}>{org?.name}</Label>
             </div>
             <div className="flex flex-col" style={{ gap: 8, background: "var(--chrome-bg)", padding: "16px 20px", borderRadius: 8, border: HAIRLINE }}>
               <div className="flex items-center" style={{ gap: 8, color: "var(--chip-color-strong)" }}>
                 <Key size={16} />
-                <Label>Object ID</Label>
+                <Label>How your role was decided</Label>
               </div>
-              <span style={{ fontFamily: "Geist Mono, monospace", fontSize: 14, color: "var(--strata-ink)" }}>{me?.entraId ?? "obj-8f92-4b31-9c8e-2d937c"}</span>
+              <span style={{ fontSize: 13, color: "var(--strata-ink)", lineHeight: "19px" }}>
+                {session?.roleBasis ?? "—"}
+              </span>
             </div>
           </div>
         </div>
 
         {/* Security Groups */}
         <div className="flex flex-col" style={{ gap: 16 }}>
-          <SectionTitle>Directory Groups</SectionTitle>
+          <SectionTitle>Directory groups</SectionTitle>
+          <Label style={{ fontSize: 12, lineHeight: "18px" }}>
+            Illustrative. Your organization keeps these in its own directory; Waterline maps them
+            onto its roles rather than asking your directory to know what a Waterline role is.
+          </Label>
           <div className="flex flex-col" style={{ border: HAIRLINE, borderRadius: 8, overflow: "hidden" }}>
             {[
               { name: "SG_All_Employees", desc: "General access to company resources." },
@@ -76,8 +143,11 @@ export function ProfileView() {
 
         {/* App Permissions */}
         <div className="flex flex-col" style={{ gap: 16 }}>
-          <SectionTitle>Application Permissions</SectionTitle>
-          <p style={{ fontSize: 14, color: "var(--chip-color)" }}>Your permissions are automatically provisioned by your Entra ID groups.</p>
+          <SectionTitle>Application permissions</SectionTitle>
+          <p style={{ fontSize: 14, color: "var(--chip-color)" }}>
+            What this role can do, and how much of the network it can see. Enforced in the UI by
+            lib/rbac.ts — in a real deployment the same checks belong on the server too.
+          </p>
           <div className="flex flex-col" style={{ border: HAIRLINE, borderRadius: 8, overflow: "hidden" }}>
             <div className="flex items-center" style={{ padding: "16px 20px", background: "var(--strata-panel)", borderBottom: HAIRLINE, gap: 16 }}>
               <div style={{ background: "#5BA83420", padding: 8, borderRadius: "50%", color: "#5BA834" }}>

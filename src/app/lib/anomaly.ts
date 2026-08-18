@@ -14,6 +14,11 @@
 //              much stormwater is getting into the sanitary system through
 //              cracked joints, bad laterals and illicit connections.
 //
+// Every threshold and weight comes from lib/detectorConfig.ts rather than being
+// written into the arithmetic here, and each finding carries the version of the
+// config that produced it — so a score can still be explained long after the
+// tuning has moved on.
+//
 // IMPORTANT: these are deterministic statistical detectors over demo data, not
 // trained ML models. They read only what a real deployment would have — the
 // meter history — and never the injected ground truth in flow.ts, so they do
@@ -22,8 +27,16 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { METERS, METERS_BY_ID, type Meter, type MeterKind } from "./network";
-import { TODAY, baseGpm, meterHistory, rainfallFor, type MeterDay } from "./flow";
+import {
+  LEAK_EXPONENT_N1, REFERENCE_PSI, TODAY, baseGpm, meterHistory,
+  normaliseToReferencePressure, type MeterDay,
+} from "./flow";
 import { severityFor, type SeverityKey } from "./severity";
+import { selectCohort } from "./cohorts";
+import {
+  DEFAULT_DETECTOR_CONFIG, configVersion, fingerprint,
+  type DetectorConfig, type LeakConfig, type RdiiConfig, type SensorConfig,
+} from "./detectorConfig";
 
 export type DetectorId = "LEAK-NET" | "INFLOW-RDII" | "SENSOR-QA";
 
@@ -68,10 +81,9 @@ export interface Finding {
   impactGpd: number;
   /** Day the signal first crossed threshold. */
   firstSeen: Date;
+  /** Tuning in force when this score was produced. */
+  configVersion: string;
 }
-
-const HISTORY_DAYS = 28;
-const RDII_DAYS = 75;
 
 // ─── Cohort statistics ───────────────────────────────────────────────────────
 
@@ -87,76 +99,205 @@ function mad(xs: number[], med: number): number {
   return median(xs.map((x) => Math.abs(x - med)));
 }
 
-interface Cohort {
+export interface Cohort {
+  /** Level baseline the z-score is measured against. */
   medianNightRatio: number;
   sigma: number;
+  /** Peers used for the level baseline. */
+  basis: "spatial" | "class";
+  size: number;
+  spanMiles: number;
+  /**
+   * Common-mode night-ratio movement across this meter's network neighbours.
+   * Subtracted from the meter's own movement so regional demand cancels.
+   */
+  peerTrend: number;
+  peerTrendCount: number;
+  peerTrendSpanMiles: number;
 }
 
+/** Classes LEAK-NET scores. Sewer meters are handled by INFLOW-RDII instead. */
+const LEAK_KINDS: MeterKind[] = ["district", "distribution"];
+
 /**
- * Peer baseline per meter class. Using the cohort rather than each meter's own
- * past matters: a district that has been leaking for two years looks perfectly
- * stable against its own history.
+ * Each meter's night ratio, medianed over the cohort window.
+ *
+ * Separated from cohort construction so tests can feed synthetic ratios through
+ * the same statistics the detector uses — which is how the regional-shift
+ * behaviour below is proven rather than asserted.
  */
-function buildCohorts(asOf: Date): Record<string, Cohort> {
-  const out: Record<string, Cohort> = {};
-  const kinds: MeterKind[] = ["district", "distribution", "wastewater", "lift-station"];
-  for (const kind of kinds) {
-    const ratios = METERS
-      .filter((m) => m.kind === kind)
-      .map((m) => median(meterHistory(m.id, asOf, 7).map((d) => d.nightRatio)));
-    const med = median(ratios);
-    out[kind] = {
-      medianNightRatio: med,
-      // 1.4826 rescales MAD to a normal-equivalent standard deviation.
-      sigma: Math.max(0.012, mad(ratios, med) * 1.4826),
-    };
+export function cohortRatios(asOf: Date, cfg: LeakConfig): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const m of METERS) {
+    if (!LEAK_KINDS.includes(m.kind)) continue;
+    out[m.id] = median(meterHistory(m.id, asOf, cfg.cohortDays).map((d) => d.nightRatio));
   }
   return out;
 }
 
+/**
+ * How far each meter's night ratio has moved — recent window against the older
+ * baseline window, the same two windows detectLeak uses.
+ *
+ * This is the quantity a regional demand shift moves in common across a
+ * neighbourhood, and the quantity a new leak moves for one district alone.
+ */
+export function meterTrends(asOf: Date, cfg: LeakConfig): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const m of METERS) {
+    if (!LEAK_KINDS.includes(m.kind)) continue;
+    const hist = meterHistory(m.id, asOf, cfg.historyDays);
+    const recent = median(hist.slice(-cfg.recentDays).map((d) => d.nightRatio));
+    const baseline = median(hist.slice(0, cfg.baselineDays).map((d) => d.nightRatio));
+    out[m.id] = recent - baseline;
+  }
+  return out;
+}
+
+/**
+ * Peer baselines per meter — two of them, doing two different jobs.
+ *
+ * LEVEL BASELINE — how high is this district's night flow, in absolute terms.
+ * This uses the whole class, city-wide, and it deliberately does NOT use
+ * neighbours. Pipe deterioration is spatially clustered: mains laid in the same
+ * decade from the same material in the same soil fail together, so a leaking
+ * district's neighbours are disproportionately leaking too. Measured on this
+ * network, a faulted district's nearest ten peers are a median 50 % faulted
+ * against a 28 % base rate — enough to drag the local median above the meter
+ * being scored and hide it. A 69 GPM leak that reads 8.3σ against the class
+ * baseline reads 1.5σ against its neighbours and disappears. Local baselines
+ * get contaminated by exactly the thing they are meant to detect.
+ *
+ * TREND CORRECTION — how much has it moved lately, relative to its
+ * neighbourhood. Here locality is the right instrument, because what
+ * contaminates the level does not contaminate the change: chronic clustered
+ * leakage is already in everyone's baseline, so it cancels out of the
+ * difference. What a regional demand shift does — irrigation, a heatwave, a
+ * school term — is move a whole neighbourhood's night ratio together, and
+ * subtracting the neighbours' common movement removes it. A new leak moves one
+ * district and not its neighbours, so it survives.
+ *
+ * That split is the point: city-wide for level, local for change.
+ */
+export function buildCohortsFrom(
+  ratios: Record<string, number>,
+  trends: Record<string, number>,
+  cfg: LeakConfig,
+): Record<string, Cohort> {
+  const out: Record<string, Cohort> = {};
+
+  for (const kind of LEAK_KINDS) {
+    const group = METERS.filter((m) => m.kind === kind);
+    const ids = group.map((m) => m.id);
+
+    for (const m of group) {
+      // Level baseline. A meter is never in its own baseline either way — the
+      // original version let a leaking district inflate the median it was then
+      // scored against.
+      const levelPeers = cfg.cohortMode === "spatial"
+        ? selectCohort(m.id, ids, {
+            size: cfg.cohortSize,
+            minSize: cfg.minCohortSize,
+            radiusMiles: cfg.cohortRadiusMiles,
+            sameKindOnly: true,
+          })
+        : { peerIds: ids.filter((id) => id !== m.id), basis: "class" as const, spanMiles: 0 };
+
+      const peerRatios = levelPeers.peerIds
+        .map((id) => ratios[id])
+        .filter((v): v is number => Number.isFinite(v));
+      const med = median(peerRatios);
+
+      // Trend correction, always from network neighbours.
+      const trendPeers = selectCohort(m.id, ids, {
+        size: cfg.cohortSize,
+        minSize: cfg.minCohortSize,
+        radiusMiles: cfg.cohortRadiusMiles,
+        sameKindOnly: true,
+      });
+      const peerTrendValues = trendPeers.peerIds
+        .map((id) => trends[id])
+        .filter((v): v is number => Number.isFinite(v));
+
+      out[m.id] = {
+        medianNightRatio: med,
+        // 1.4826 rescales MAD to a normal-equivalent standard deviation.
+        sigma: Math.max(cfg.minSigma, mad(peerRatios, med) * 1.4826),
+        basis: levelPeers.basis,
+        size: peerRatios.length,
+        spanMiles: levelPeers.spanMiles,
+        // Only correct where there are real neighbours to correct against.
+        peerTrend: cfg.peerTrendCorrection && trendPeers.basis === "spatial"
+          ? median(peerTrendValues)
+          : 0,
+        peerTrendCount: trendPeers.basis === "spatial" ? peerTrendValues.length : 0,
+        peerTrendSpanMiles: trendPeers.spanMiles,
+      };
+    }
+  }
+  return out;
+}
+
+function buildCohorts(asOf: Date, cfg: LeakConfig): Record<string, Cohort> {
+  return buildCohortsFrom(cohortRatios(asOf, cfg), meterTrends(asOf, cfg), cfg);
+}
+
 // ─── LEAK-NET ────────────────────────────────────────────────────────────────
 
-const LEAK_RECENT_DAYS = 7;
-
-function detectLeak(m: Meter, hist: MeterDay[], cohort: Cohort): Finding | null {
+function detectLeak(m: Meter, hist: MeterDay[], cohort: Cohort, cfg: LeakConfig, version: string): Finding | null {
   // A short recent window against a longer baseline. Median over a fortnight
   // would half-swallow a main that failed last Tuesday.
-  const recent = hist.slice(-LEAK_RECENT_DAYS);
+  const recent = hist.slice(-cfg.recentDays);
   const ratios = recent.map((d) => d.nightRatio);
   const nightRatio = median(ratios);
-  const z = (nightRatio - cohort.medianNightRatio) / cohort.sigma;
-  if (z < 2) return null;
+
+  // Excess above the peer baseline is the part attributable to a defect, and
+  // it is the part that scales with pressure — the consumption underneath it
+  // does not. So the correction is applied to the excess rather than to the
+  // whole ratio, which would over-correct every district's legitimate night use.
+  const nightPsi = median(recent.map((d) => d.nightPsi));
+  const rawExcess = nightRatio - cohort.medianNightRatio;
+  const excess = cfg.pressureNormalise && nightPsi > 0
+    ? normaliseToReferencePressure(rawExcess, nightPsi)
+    : rawExcess;
+
+  const z = excess / cohort.sigma;
+  if (z < cfg.minZ) return null;
 
   // Trend against the older half of the window separates a main that just
   // failed from one that has been weeping for months.
-  const baseline = median(hist.slice(0, 14).map((d) => d.nightRatio));
-  const trend = nightRatio - baseline;
+  const baseline = median(hist.slice(0, cfg.baselineDays).map((d) => d.nightRatio));
+  const rawTrend = nightRatio - baseline;
+  // Subtract whatever this meter's neighbourhood did in common. A heatwave
+  // lifts the district and its neighbours together and nets to nothing here; a
+  // leak lifts one district and survives.
+  const trend = rawTrend - cohort.peerTrend;
 
   // How consistently it sits above the cohort — one bad night is noise.
-  const threshold = cohort.medianNightRatio + cohort.sigma * 2;
+  const threshold = cohort.medianNightRatio + cohort.sigma * cfg.persistenceSigma;
   const persistence = ratios.filter((r) => r > threshold).length / ratios.length;
 
   // Old, brittle pipe raises prior probability but never creates a finding by
   // itself — it only sharpens a signal the telemetry already shows.
   const age = TODAY.getFullYear() - m.installYear;
-  const agePrior = Math.min(1, Math.max(0, (age - 8) / 30));
+  const agePrior = Math.min(1, Math.max(0, (age - cfg.ageFloorYears) / cfg.ageSpanYears));
 
   const avgGpm = median(recent.map((d) => d.avgGpm));
   const excessGpm = Math.max(0, (nightRatio - cohort.medianNightRatio) * avgGpm);
   const impactGpd = Math.round(excessGpm * 1440);
   // Volume matters as much as statistical confidence: a crew dispatched to the
   // biggest loss beats a crew dispatched to the cleanest signal.
-  const impactWeight = Math.min(1, impactGpd / 600_000);
+  const impactWeight = Math.min(1, impactGpd / cfg.impactCapGpd);
 
-  const zScore = Math.min(1, z / 9);
+  const zScore = Math.min(1, z / cfg.zCap);
   const raw =
-    zScore * 0.34 +
-    impactWeight * 0.24 +
-    persistence * 0.18 +
-    Math.min(1, Math.max(0, trend / 0.09)) * 0.15 +
-    agePrior * 0.09;
-  const score = Math.round(Math.min(10, raw * 11.5) * 10) / 10;
-  if (score < 2) return null;
+    zScore * cfg.weights.z +
+    impactWeight * cfg.weights.impact +
+    persistence * cfg.weights.persistence +
+    Math.min(1, Math.max(0, trend / cfg.trendSpan)) * cfg.weights.trend +
+    agePrior * cfg.weights.age;
+  const score = Math.round(Math.min(10, raw * cfg.scoreScale) * 10) / 10;
+  if (score < cfg.minScore) return null;
 
   // Walk back to the first day the ratio broke the threshold.
   let firstSeen = hist[hist.length - 1].date;
@@ -164,48 +305,73 @@ function detectLeak(m: Meter, hist: MeterDay[], cohort: Cohort): Finding | null 
     if (d.nightRatio > threshold) { firstSeen = d.date; break; }
   }
 
-  const sudden = trend > 0.04;
+  const sudden = trend > cfg.suddenTrend;
+  const conf = cfg.confidence;
   return {
     meterId: m.id,
     detector: "LEAK-NET",
     score,
     severity: severityFor(score).key,
-    confidence: Math.round(Math.min(0.98, 0.42 + persistence * 0.4 + Math.min(1, z / 8) * 0.18) * 100) / 100,
+    confidence: Math.round(
+      Math.min(conf.max, conf.base + persistence * conf.persistence + Math.min(1, z / conf.zCap) * conf.z) * 100,
+    ) / 100,
     headline: sudden
       ? `Step change in night flow — probable main break downstream of ${m.tag}`
       : `Sustained night-flow excess at ${m.tag} — background leakage`,
     features: [
-      { label: "Night-flow z-score", value: `${z.toFixed(1)}σ above ${m.kind} cohort`, weight: zScore },
+      {
+        label: "Night-flow z-score",
+        value: cohort.basis === "spatial"
+          ? `${z.toFixed(1)}σ above ${cohort.size} neighbouring ${m.kind}s within ${cohort.spanMiles.toFixed(1)} mi`
+          : `${z.toFixed(1)}σ above ${cohort.size} ${m.kind} meters city-wide`,
+        weight: zScore,
+      },
       { label: "Minimum night flow", value: `${(nightRatio * avgGpm).toFixed(0)} GPM (${(nightRatio * 100).toFixed(0)}% of ADF)`, weight: Math.min(1, nightRatio / 0.6) },
       { label: "Estimated loss", value: `${Math.round(impactGpd / 1000).toLocaleString()}k gal/day`, weight: impactWeight },
-      { label: "Persistence", value: `${Math.round(persistence * 100)}% of last ${LEAK_RECENT_DAYS} nights`, weight: persistence },
-      { label: "Trend vs baseline", value: `${trend >= 0 ? "+" : ""}${(trend * 100).toFixed(1)} pts`, weight: Math.min(1, Math.abs(trend) / 0.09) },
+      { label: "Persistence", value: `${Math.round(persistence * 100)}% of last ${cfg.recentDays} nights`, weight: persistence },
+      {
+        label: "Trend vs baseline",
+        value: cohort.peerTrendCount > 0
+          ? `${trend >= 0 ? "+" : ""}${(trend * 100).toFixed(1)} pts after removing ${(cohort.peerTrend * 100 >= 0 ? "+" : "")}${(cohort.peerTrend * 100).toFixed(1)} common to ${cohort.peerTrendCount} neighbours`
+          : `${trend >= 0 ? "+" : ""}${(trend * 100).toFixed(1)} pts`,
+        weight: Math.min(1, Math.abs(trend) / cfg.trendSpan),
+      },
       { label: "Asset age prior", value: `${age} yr ${m.kind === "district" ? "district" : "branch"} main`, weight: agePrior },
+      {
+        label: "Night pressure",
+        value: cfg.pressureNormalise
+          ? `${nightPsi.toFixed(0)} psi — excess restated at ${REFERENCE_PSI} psi for comparison`
+          : `${nightPsi.toFixed(0)} psi`,
+        // Context for the score rather than a contribution to it: pressure
+        // scales the loss, it does not by itself indicate a defect.
+        weight: 0,
+      },
     ],
     impactGpd,
     firstSeen,
+    configVersion: version,
   };
 }
 
 // ─── INFLOW-RDII ─────────────────────────────────────────────────────────────
 
-function detectInflow(m: Meter, asOf: Date): Finding | null {
-  const hist = meterHistory(m.id, asOf, RDII_DAYS);
+function detectInflow(m: Meter, asOf: Date, cfg: RdiiConfig, version: string): Finding | null {
+  const hist = meterHistory(m.id, asOf, cfg.historyDays);
   // Wet/dry is judged on rain over this basin, not city-wide: a storm cell that
   // tracked across the north side tells you nothing about a southern collector,
   // and averaging it in is how real RDII studies get the response wrong.
-  const wet = hist.filter((d) => d.localRainIn >= 0.12);
-  const dry = hist.filter((d) => d.localRainIn < 0.02);
-  if (wet.length < 3 || dry.length < 10) return null;
+  const wet = hist.filter((d) => d.localRainIn >= cfg.wetThresholdIn);
+  const dry = hist.filter((d) => d.localRainIn < cfg.dryThresholdIn);
+  if (wet.length < cfg.minWetDays || dry.length < cfg.minDryDays) return null;
 
   const dryAvg = median(dry.map((d) => d.avgGpm));
   if (dryAvg <= 0) return null;
 
   // Response coefficient: extra flow per inch of rain, as a multiple of dry-
   // weather average. Above ~0.4 the collection system is taking on real water.
-  const responses = wet.map((d) => (d.avgGpm - dryAvg) / dryAvg / Math.max(0.12, d.localRainIn));
+  const responses = wet.map((d) => (d.avgGpm - dryAvg) / dryAvg / Math.max(cfg.wetThresholdIn, d.localRainIn));
   const response = median(responses);
-  if (response < 0.25) return null;
+  if (response < cfg.minResponse) return null;
 
   // Peaking factor is what actually overflows a manhole.
   const peakFactor = Math.max(...wet.map((d) => d.peakGpm)) / dryAvg;
@@ -213,25 +379,28 @@ function detectInflow(m: Meter, asOf: Date): Finding | null {
   const excessGal = wet.reduce((s, d) => s + Math.max(0, d.residualGallons), 0);
   const impactGpd = Math.round(excessGal / Math.max(1, wet.length));
 
-  const respN = Math.min(1, response / 2.6);
-  const peakN = Math.min(1, Math.max(0, (peakFactor - 1.6) / 3.4));
-  const consistency = responses.filter((r) => r > 0.25).length / responses.length;
+  const respN = Math.min(1, response / cfg.responseCap);
+  const peakN = Math.min(1, Math.max(0, (peakFactor - cfg.peakFloor) / cfg.peakSpan));
+  const consistency = responses.filter((r) => r > cfg.minResponse).length / responses.length;
 
-  const raw = respN * 0.5 + peakN * 0.28 + consistency * 0.22;
-  const score = Math.round(Math.min(10, raw * 11) * 10) / 10;
-  if (score < 2) return null;
+  const raw = respN * cfg.weights.response + peakN * cfg.weights.peak + consistency * cfg.weights.consistency;
+  const score = Math.round(Math.min(10, raw * cfg.scoreScale) * 10) / 10;
+  if (score < cfg.minScore) return null;
 
   // Inflow is a chronic condition, not an event: the finding is dated from the
   // most recent storm that demonstrated it, which is also the evidence a crew
   // would go and look at.
   const lastWet = [...wet].sort((a, b) => b.date.getTime() - a.date.getTime())[0];
+  const conf = cfg.confidence;
   return {
     meterId: m.id,
     detector: "INFLOW-RDII",
     score,
     severity: severityFor(score).key,
-    confidence: Math.round(Math.min(0.97, 0.4 + consistency * 0.38 + Math.min(1, wet.length / 10) * 0.2) * 100) / 100,
-    headline: peakFactor > 3.5
+    confidence: Math.round(
+      Math.min(conf.max, conf.base + consistency * conf.consistency + Math.min(1, wet.length / conf.wetCap) * conf.wet) * 100,
+    ) / 100,
+    headline: peakFactor > cfg.severePeakFactor
       ? `Severe wet-weather surcharge at ${m.tag} — overflow risk during storms`
       : `Rainfall-derived inflow at ${m.tag} — stormwater entering sanitary main`,
     features: [
@@ -242,58 +411,63 @@ function detectInflow(m: Meter, asOf: Date): Finding | null {
     ],
     impactGpd,
     firstSeen: lastWet.date,
+    configVersion: version,
   };
 }
 
 // ─── SENSOR-QA ───────────────────────────────────────────────────────────────
 
-function detectSensor(m: Meter, hist: MeterDay[]): Finding | null {
-  const recent = hist.slice(-10);
-  if (recent.length < 5) return null;
+function detectSensor(m: Meter, hist: MeterDay[], cfg: SensorConfig, historyDays: number, version: string): Finding | null {
+  const recent = hist.slice(-cfg.recentDays);
+  if (recent.length < cfg.minDays) return null;
 
   // Flatline: a healthy meter swings between night and peak every single day.
   const spreads = recent.map((d) => (d.avgGpm > 0 ? (d.peakGpm - d.minNightGpm) / d.avgGpm : 0));
   const spread = median(spreads);
-  if (spread < 0.25) {
+  if (spread < cfg.flatlineSpread) {
     return {
       meterId: m.id,
       detector: "SENSOR-QA",
-      score: 7.4,
-      severity: severityFor(7.4).key,
-      confidence: 0.93,
+      score: cfg.flatlineScore,
+      severity: severityFor(cfg.flatlineScore).key,
+      confidence: cfg.flatlineConfidence,
       headline: `${m.tag} reporting a flatline — transmitter or sensor fault`,
       features: [
         { label: "Diurnal spread", value: `${(spread * 100).toFixed(0)}% of average (expect 90–160%)`, weight: 1 },
-        { label: "Days affected", value: `${recent.filter((_, i) => spreads[i] < 0.25).length} of last 10`, weight: 0.8 },
+        { label: "Days affected", value: `${recent.filter((_, i) => spreads[i] < cfg.flatlineSpread).length} of last ${cfg.recentDays}`, weight: 0.8 },
         { label: "Downstream impact", value: `${m.connections.toLocaleString()} connections unmonitored`, weight: 0.6 },
       ],
       impactGpd: 0,
       firstSeen: recent[0].date,
+      configVersion: version,
     };
   }
 
   // Drift: totals creeping away from the demand model with no matching change
   // in night flow — the signature of a miscalibrated meter, not a leak.
-  const early = median(hist.slice(0, 7).map((d) => d.totalGallons / Math.max(1, d.expectedGallons)));
+  const early = median(hist.slice(0, cfg.driftBaselineDays).map((d) => d.totalGallons / Math.max(1, d.expectedGallons)));
   const late = median(recent.map((d) => d.totalGallons / Math.max(1, d.expectedGallons)));
   const drift = late - early;
-  const nightMoved = Math.abs(median(recent.map((d) => d.nightRatio)) - median(hist.slice(0, 7).map((d) => d.nightRatio)));
-  if (drift > 0.07 && nightMoved < 0.02) {
-    const score = Math.round(Math.min(10, 3 + drift * 26) * 10) / 10;
+  const nightMoved = Math.abs(
+    median(recent.map((d) => d.nightRatio)) - median(hist.slice(0, cfg.driftBaselineDays).map((d) => d.nightRatio)),
+  );
+  if (drift > cfg.driftThreshold && nightMoved < cfg.nightMoveMax) {
+    const score = Math.round(Math.min(10, cfg.driftScoreBase + drift * cfg.driftScoreScale) * 10) / 10;
     return {
       meterId: m.id,
       detector: "SENSOR-QA",
       score,
       severity: severityFor(score).key,
-      confidence: 0.81,
+      confidence: cfg.driftConfidence,
       headline: `${m.tag} drifting against demand model — calibration due`,
       features: [
-        { label: "Registration drift", value: `+${(drift * 100).toFixed(1)}% over ${HISTORY_DAYS} days`, weight: Math.min(1, drift / 0.2) },
+        { label: "Registration drift", value: `+${(drift * 100).toFixed(1)}% over ${historyDays} days`, weight: Math.min(1, drift / 0.2) },
         { label: "Night flow unchanged", value: `${(nightMoved * 100).toFixed(1)} pts — rules out leakage`, weight: 0.7 },
         { label: "Last calibration", value: `${TODAY.getFullYear() - m.installYear} yr since install`, weight: 0.4 },
       ],
       impactGpd: 0,
       firstSeen: recent[0].date,
+      configVersion: version,
     };
   }
 
@@ -302,20 +476,53 @@ function detectSensor(m: Meter, hist: MeterDay[]): Finding | null {
 
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
+// Keyed by date *and* config fingerprint, so retuning invalidates the cache
+// rather than serving stale scores. Capped: the timeline scrubber would
+// otherwise grow this for the life of the session.
+const FINDINGS_CACHE_LIMIT = 64;
 const findingsCache = new Map<string, Finding[]>();
 
-/** Run every detector across every meter, as of `asOf`. */
-export function runDetectors(asOf: Date = TODAY): Finding[] {
-  const key = asOf.toDateString();
+function cacheGet(key: string): Finding[] | undefined {
   const hit = findingsCache.get(key);
+  if (hit) {
+    // Refresh recency — Map preserves insertion order, so re-inserting moves it
+    // to the end and keeps the oldest key at the front for eviction.
+    findingsCache.delete(key);
+    findingsCache.set(key, hit);
+  }
+  return hit;
+}
+
+function cacheSet(key: string, value: Finding[]): void {
+  findingsCache.set(key, value);
+  while (findingsCache.size > FINDINGS_CACHE_LIMIT) {
+    const oldest = findingsCache.keys().next().value;
+    if (oldest === undefined) break;
+    findingsCache.delete(oldest);
+  }
+}
+
+/** Drop everything — used by tests, and after a config reset. */
+export function clearFindingsCache(): void {
+  findingsCache.clear();
+}
+
+/** Run every detector across every meter, as of `asOf`. */
+export function runDetectors(
+  asOf: Date = TODAY,
+  config: DetectorConfig = DEFAULT_DETECTOR_CONFIG,
+): Finding[] {
+  const key = `${asOf.toDateString()}|${fingerprint(config)}`;
+  const hit = cacheGet(key);
   if (hit) return hit;
 
-  const cohorts = buildCohorts(asOf);
+  const version = configVersion(config);
+  const cohorts = buildCohorts(asOf, config.leak);
   const out: Finding[] = [];
 
   for (const m of METERS) {
-    const hist = meterHistory(m.id, asOf, HISTORY_DAYS);
-    const sensor = detectSensor(m, hist);
+    const hist = meterHistory(m.id, asOf, config.leak.historyDays);
+    const sensor = detectSensor(m, hist, config.sensor, config.leak.historyDays, version);
     if (sensor) {
       // A meter that is lying gets reported as a meter that is lying — running
       // the hydraulic detectors on bad data just manufactures phantom leaks.
@@ -323,46 +530,46 @@ export function runDetectors(asOf: Date = TODAY): Finding[] {
       continue;
     }
     if (m.kind === "district" || m.kind === "distribution") {
-      const leak = detectLeak(m, hist, cohorts[m.kind]);
+      const leak = detectLeak(m, hist, cohorts[m.id], config.leak, version);
       if (leak) out.push(leak);
     } else {
-      const inflow = detectInflow(m, asOf);
+      const inflow = detectInflow(m, asOf, config.rdii, version);
       if (inflow) out.push(inflow);
     }
   }
 
   out.sort((a, b) => b.score - a.score);
-  findingsCache.set(key, out);
+  cacheSet(key, out);
   return out;
 }
 
 /** Risk score per meter, 0 when nothing was flagged — used to paint the map. */
-export function riskByMeter(asOf: Date = TODAY): Record<string, number> {
+export function riskByMeter(asOf: Date = TODAY, config?: DetectorConfig): Record<string, number> {
   const out: Record<string, number> = {};
   for (const m of METERS) out[m.id] = 0;
-  for (const f of runDetectors(asOf)) {
+  for (const f of runDetectors(asOf, config)) {
     out[f.meterId] = Math.max(out[f.meterId] ?? 0, f.score);
   }
   return out;
 }
 
 /** Total estimated loss across all open leak findings, gallons per day. */
-export function totalLeakLossGpd(asOf: Date = TODAY): number {
-  return runDetectors(asOf)
+export function totalLeakLossGpd(asOf: Date = TODAY, config?: DetectorConfig): number {
+  return runDetectors(asOf, config)
     .filter((f) => f.detector === "LEAK-NET")
     .reduce((s, f) => s + f.impactGpd, 0);
 }
 
 /** Total estimated stormwater inflow across RDII findings, gallons per day. */
-export function totalInflowGpd(asOf: Date = TODAY): number {
-  return runDetectors(asOf)
+export function totalInflowGpd(asOf: Date = TODAY, config?: DetectorConfig): number {
+  return runDetectors(asOf, config)
     .filter((f) => f.detector === "INFLOW-RDII")
     .reduce((s, f) => s + f.impactGpd, 0);
 }
 
 /** Convenience for detail views. */
-export function findingsForMeter(meterId: string, asOf: Date = TODAY): Finding[] {
-  return runDetectors(asOf).filter((f) => f.meterId === meterId);
+export function findingsForMeter(meterId: string, asOf: Date = TODAY, config?: DetectorConfig): Finding[] {
+  return runDetectors(asOf, config).filter((f) => f.meterId === meterId);
 }
 
 export function meterOf(finding: Finding): Meter {

@@ -10,14 +10,15 @@ import {
 } from "../lib/alerts";
 import { DETECTORS } from "../lib/anomaly";
 import { PRESSURE_ZONES } from "../lib/austin";
-import { METERS_BY_ID } from "../lib/network";
+import { METERS_BY_ID, type Meter } from "../lib/network";
+import { isolationForMeter } from "../lib/isolation";
 import { SEVERITY_LEVELS, bandColor, severityByKey, severityRank, type SeverityKey } from "../lib/severity";
 import { can, filterAlerts } from "../lib/rbac";
 import { dateTime, gpd } from "../lib/format";
 import { useApp } from "../state/AppState";
 import { useViewport } from "../App";
 import {
-  DataTable, FONT_LABEL, HAIRLINE, Label, Modal, Mono, Notice, PageHeader, SectionTitle,
+  DataTable, FONT_LABEL, HAIRLINE, InfoButton, Label, Modal, Mono, Notice, PageHeader, SectionTitle,
   SegmentedToggle, SeverityBadge, SolidButton, StatRow, StatTile, Tag, TextButton, WeightBar,
   type Column,
 } from "../components/strata/Primitives";
@@ -25,9 +26,9 @@ import {
 type StatusFilter = "open" | "all" | AlertStatus;
 
 export function AlertsView() {
-  const { role, alerts, selectedAlertId, selectAlert, alertsStatusFilter: statusFilter, setAlertsStatusFilter: setStatusFilter } = useApp();
+  const { role, scope, alerts, selectedAlertId, selectAlert, alertsStatusFilter: statusFilter, setAlertsStatusFilter: setStatusFilter } = useApp();
   const viewport = useViewport();
-  const scoped = useMemo(() => filterAlerts(role, alerts), [role, alerts]);
+  const scoped = useMemo(() => filterAlerts(scope, alerts), [scope, alerts]);
   const [severityFilter, setSeverityFilter] = useState<SeverityKey | "all">("all");
   const [zoneFilter, setZoneFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
@@ -276,7 +277,7 @@ function AlertDetail({ alert, onClose, hideHeading }: { alert: Alert; onClose: (
             <div style={{ background: "var(--chrome-bg)", border: HAIRLINE, borderRadius: 6, padding: 18 }}>
               {alert.source === "customer" ? (
                 <div style={{ fontFamily: "Geist, sans-serif", fontSize: 14, color: "var(--strata-ink)", lineHeight: "22px" }}>
-                  {alert.detail || "No description provided."}
+                  {alert.title || "No description provided."}
                 </div>
               ) : (
                 <div className="flex flex-col" style={{ gap: 16 }}>
@@ -308,6 +309,8 @@ function AlertDetail({ alert, onClose, hideHeading }: { alert: Alert; onClose: (
               </div>
             </div>
           )}
+
+          {meter && <ShutdownPlan meter={meter} />}
 
           {/* Activity / Comments */}
           <div className="flex flex-col" style={{ gap: 20 }}>
@@ -360,14 +363,13 @@ function AlertDetail({ alert, onClose, hideHeading }: { alert: Alert; onClose: (
                   />
                   <div className="flex justify-end gap-2">
                     <SolidButton 
-                      type="button" 
                       tone="quiet" 
                       disabled={!note.trim()} 
                       onClick={() => { if (note.trim()) { addNote(alert.id, note.trim(), true); setNote(""); } }}
                     >
                       <Lock size={14} style={{ marginRight: 6 }} /> Add Internal Note
                     </SolidButton>
-                    <SolidButton disabled={!note.trim()} type="submit">Save Note</SolidButton>
+                    <SolidButton disabled={!note.trim()}>Save Note</SolidButton>
                   </div>
                 </form>
               </div>
@@ -493,6 +495,62 @@ function AlertDetail({ alert, onClose, hideHeading }: { alert: Alert; onClose: (
           </div>
 
         </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * What it takes to work on this district: which valves to close, and who loses
+ * supply while they are shut. The leak search area says where to look; this is
+ * the question the crew asks next, and it is the one that decides whether the
+ * job needs a night shift and a customer notification.
+ */
+function ShutdownPlan({ meter }: { meter: Meter }) {
+  const plan = useMemo(() => isolationForMeter(meter), [meter]);
+  if (!plan) return null;
+
+  return (
+    <div className="flex flex-col" style={{ gap: 12 }}>
+      <div className="flex items-center" style={{ gap: 9 }}>
+        <Label style={{ fontSize: 14, fontWeight: 500, color: "var(--strata-ink)" }}>Shutdown plan</Label>
+        <InfoButton tip="Valves at each end of the main are closed, then the network is re-checked for what can still reach a treatment plant. Connectivity only — this says who is cut off, not what the pressure does at the ones still connected." />
+      </div>
+
+      <div
+        className="flex flex-col"
+        style={{ gap: 14, background: "var(--chrome-bg)", border: HAIRLINE, borderRadius: 6, padding: 18 }}
+      >
+        <div className="grid grid-cols-2" style={{ gap: "12px 24px" }}>
+          <KeyValue k="Valves to close" v={plan.valves.map((v) => v.id).join(", ") || "—"} />
+          <KeyValue k="Main out of service" v={`${Math.round(plan.isolatedLengthFt).toLocaleString()} ft`} />
+          <KeyValue
+            k="Customers affected"
+            v={plan.hasRedundantFeed ? "None — fed from another direction" : plan.customersAffected.toLocaleString()}
+          />
+          <KeyValue k="Meters going blind" v={plan.metersAffected.length ? plan.metersAffected.map((m) => m.tag).join(", ") : "None"} />
+        </div>
+
+        {plan.hasRedundantFeed ? (
+          <Notice>
+            The grid can feed round this closure, so the repair can be scheduled in normal hours
+            without a customer notification.
+          </Notice>
+        ) : (
+          <Notice tone="warn">
+            {plan.customersAffected.toLocaleString()} connections lose supply for the duration.
+            This needs a planned outage notice, and probably a night shift.
+          </Notice>
+        )}
+
+        {plan.staleValves.length > 0 && (
+          <Notice tone="error">
+            {plan.staleValves.length === 1 ? "A valve on this main has" : `${plan.staleValves.length} valves on this main have`}{" "}
+            not been exercised in over five years ({plan.staleValves.map((v) => `${v.id}, last ${v.lastExercisedYear}`).join("; ")}).
+            Exercise before relying on {plan.staleValves.length === 1 ? "it" : "them"} — a valve that
+            will not close turns this into a much larger shutdown.
+          </Notice>
+        )}
       </div>
     </div>
   );

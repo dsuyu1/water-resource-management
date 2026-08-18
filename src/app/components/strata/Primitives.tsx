@@ -99,16 +99,56 @@ export function HoverTip({ tip, children, width = 200 }: { tip: React.ReactNode;
   );
 }
 
+/** Focusable descendants, in tab order. */
+const FOCUSABLE = [
+  "a[href]", "button:not([disabled])", "input:not([disabled])", "select:not([disabled])",
+  "textarea:not([disabled])", '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+let modalSeq = 0;
+
 export function Modal({
   title, subtitle, onClose, children, width = "min(860px, 94vw)",
 }: {
   title: string; subtitle?: string; onClose: () => void; children: React.ReactNode; width?: string;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useRef(`modal-title-${++modalSeq}`).current;
+
+  // Escape closes; Tab is trapped inside the dialog. Without the trap, tabbing
+  // walks out into the page behind the overlay, which for a keyboard user means
+  // operating controls they cannot see.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { onClose(); return; }
+      if (e.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const items = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE))
+        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (!items.length) { e.preventDefault(); return; }
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      // Send focus back where it came from, so closing a dialog does not dump
+      // the caret at the top of the document.
+      previouslyFocused?.focus?.();
+    };
   }, [onClose]);
+
   return (
     <div
       onClick={onClose}
@@ -118,17 +158,24 @@ export function Modal({
       }}
     >
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         style={{
           background: "var(--strata-bg)", color: "var(--strata-ink)", borderRadius: 10,
           border: HAIRLINE, boxShadow: "0 20px 60px rgba(0,0,0,0.3)",
-          width, maxHeight: "88vh", overflowY: "auto", padding: 28,
+          width, maxHeight: "88vh", overflowY: "auto", padding: 28, outline: "none",
         }}
         className="strata-scroll"
       >
         <div className="flex items-start justify-between" style={{ marginBottom: 20, gap: 16 }}>
           <div>
-            <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 200, fontSize: 22, lineHeight: "28px" }}>{title}</div>
+            <div id={titleId} style={{ fontFamily: FONT_DISPLAY, fontWeight: 200, fontSize: 22, lineHeight: "28px" }}>
+              {title}
+            </div>
             {subtitle && (
               <div style={{ fontFamily: FONT_LABEL, fontWeight: 400, fontSize: 12, letterSpacing: "0.3px", color: "var(--chip-color)", marginTop: 4 }}>
                 {subtitle}
@@ -324,9 +371,9 @@ export function SeverityBadge({ severity, label }: { severity: SeverityKey; labe
   );
 }
 
-export function Label({ children, style }: { children: React.ReactNode; style?: React.CSSProperties }) {
+export function Label({ children, style, id }: { children: React.ReactNode; style?: React.CSSProperties; id?: string }) {
   return (
-    <span style={{ fontFamily: FONT_LABEL, fontWeight: 400, fontSize: 12, lineHeight: "18px", letterSpacing: "0.4px", color: "var(--chip-color)", ...style }}>
+    <span id={id} style={{ fontFamily: FONT_LABEL, fontWeight: 400, fontSize: 12, lineHeight: "18px", letterSpacing: "0.4px", color: "var(--chip-color)", ...style }}>
       {children}
     </span>
   );
@@ -632,14 +679,15 @@ export function WeightBar({ weight, color }: { weight: number; color?: string })
 export interface Column<T> {
   key: string;
   header: string;
-  width?: string;
+  /** Any CSS width; a bare number is treated as pixels, as elsewhere in React. */
+  width?: string | number;
   align?: "left" | "right";
   render: (row: T) => React.ReactNode;
   sort?: (row: T) => number | string;
 }
 
 export function DataTable<T>({
-  columns, rows, onRowClick, selectedKey, rowKey, empty = "Nothing to show",
+  columns, rows, onRowClick, selectedKey, rowKey, empty = "Nothing to show", caption,
 }: {
   columns: Column<T>[];
   rows: T[];
@@ -647,6 +695,8 @@ export function DataTable<T>({
   selectedKey?: string;
   rowKey: (row: T) => string;
   empty?: string;
+  /** Announced to screen readers to say what the table lists. */
+  caption?: string;
 }) {
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [asc, setAsc] = useState(false);
@@ -661,31 +711,57 @@ export function DataTable<T>({
     });
   })();
 
+  const toggleSort = (key: string) => {
+    if (sortKey === key) setAsc((v) => !v);
+    else { setSortKey(key); setAsc(false); }
+  };
+
   return (
     <div style={{ width: "100%", overflowX: "auto" }} className="strata-scroll">
       <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 520 }}>
+        {caption && <caption className="strata-visually-hidden">{caption}</caption>}
         <thead>
           <tr>
-            {columns.map((c) => (
-              <th
-                key={c.key}
-                onClick={() => {
-                  if (!c.sort) return;
-                  if (sortKey === c.key) setAsc((v) => !v);
-                  else { setSortKey(c.key); setAsc(false); }
-                }}
-                style={{
-                  textAlign: c.align ?? "left", width: c.width, padding: "0 10px 8px 0",
-                  borderBottom: HAIRLINE, whiteSpace: "nowrap",
-                  fontFamily: FONT_LABEL, fontWeight: 400, fontSize: 11, letterSpacing: "0.6px",
-                  textTransform: "uppercase", color: "var(--chip-color)",
-                  cursor: c.sort ? "pointer" : "default", userSelect: "none",
-                }}
-              >
-                {c.header}
-                {sortKey === c.key && <span style={{ marginLeft: 4 }}>{asc ? "↑" : "↓"}</span>}
-              </th>
-            ))}
+            {columns.map((c) => {
+              const active = sortKey === c.key;
+              return (
+                <th
+                  key={c.key}
+                  scope="col"
+                  // aria-sort is how a screen reader announces the current sort;
+                  // the arrow glyph alone tells it nothing.
+                  aria-sort={c.sort ? (active ? (asc ? "ascending" : "descending") : "none") : undefined}
+                  style={{
+                    textAlign: c.align ?? "left", width: c.width, padding: "0 10px 8px 0",
+                    borderBottom: HAIRLINE, whiteSpace: "nowrap",
+                    fontFamily: FONT_LABEL, fontWeight: 400, fontSize: 11, letterSpacing: "0.6px",
+                    textTransform: "uppercase", color: "var(--chip-color)", userSelect: "none",
+                  }}
+                >
+                  {c.sort ? (
+                    // A real button, so it is reachable by keyboard and announced
+                    // as something that can be pressed.
+                    <button
+                      type="button"
+                      onClick={() => toggleSort(c.key)}
+                      style={{
+                        font: "inherit", letterSpacing: "inherit", textTransform: "inherit",
+                        color: "inherit", background: "none", border: "none", padding: 0,
+                        cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 4,
+                        textAlign: "inherit",
+                      }}
+                    >
+                      {c.header}
+                      <span aria-hidden="true" style={{ opacity: active ? 1 : 0.35 }}>
+                        {active ? (asc ? "↑" : "↓") : "↕"}
+                      </span>
+                    </button>
+                  ) : (
+                    c.header
+                  )}
+                </th>
+              );
+            })}
           </tr>
         </thead>
         <tbody>
@@ -699,12 +775,29 @@ export function DataTable<T>({
           {sorted.map((row) => {
             const key = rowKey(row);
             const selected = selectedKey === key;
+            const interactive = Boolean(onRowClick);
             return (
               <tr
                 key={key}
                 onClick={() => onRowClick?.(row)}
+                // A clickable row that only responds to a mouse is unusable for
+                // a keyboard operator — which, in this app, means they cannot
+                // open a ticket at all.
+                tabIndex={interactive ? 0 : undefined}
+                aria-selected={interactive ? selected : undefined}
+                onKeyDown={
+                  interactive
+                    ? (e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onRowClick!(row);
+                        }
+                      }
+                    : undefined
+                }
+                className={interactive ? "strata-row" : undefined}
                 style={{
-                  cursor: onRowClick ? "pointer" : "default",
+                  cursor: interactive ? "pointer" : "default",
                   background: selected ? "var(--chrome-bg)" : "transparent",
                   transition: "background 140ms",
                 }}

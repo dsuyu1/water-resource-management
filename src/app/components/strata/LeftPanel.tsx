@@ -655,8 +655,8 @@ function NightFlowProfile({ asOf, findings, onSelectMeter }: {
 
 /** Jump from a meter on the map straight to the ticket its anomaly raised. */
 function MeterTicketLink({ meterId }: { meterId: string }) {
-  const { alerts, selectAlert, setView, role } = useApp();
-  const scoped = useMemo(() => filterAlerts(role, alerts), [role, alerts]);
+  const { alerts, selectAlert, setView, scope } = useApp();
+  const scoped = useMemo(() => filterAlerts(scope, alerts), [scope, alerts]);
   const alert = useMemo(
     () => scoped.filter((a) => a.meterId === meterId).sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || b.score - a.score)[0],
     [scoped, meterId],
@@ -679,7 +679,7 @@ function MeterTicketLink({ meterId }: { meterId: string }) {
             {alert.title}
           </span>
           <Label style={{ fontSize: 10 }}>
-            {alert.ref} · {alert.status}{alert.assignee ? ` · ${alert.assignee}` : " · unassigned"}
+            {alert.ref} · {alert.status}{alert.assigneeId ? ` · ${alert.assigneeId}` : " · unassigned"}
           </Label>
         </span>
       </span>
@@ -853,18 +853,39 @@ function agedRisk(material: string): number {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function YearAtAGlance({ asOf }: { asOf: Date }) {
-  const currentMonth = asOf.getMonth();
+  const { allAlerts, alertsMonthFilter, setAlertsMonthFilter } = useApp();
+  
+  const currentMonth = alertsMonthFilter !== null ? alertsMonthFilter : asOf.getMonth();
   const currentYear = asOf.getFullYear();
   const months = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
   const shortMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   
+  const monthCounts = useMemo(() => {
+    const counts = new Array(12).fill(0);
+    allAlerts.forEach(a => {
+      if (a.openedAt.getFullYear() === currentYear) {
+        counts[a.openedAt.getMonth()]++;
+      }
+    });
+    return counts;
+  }, [allAlerts, currentYear]);
+  
+  const maxCount = Math.max(...monthCounts, 1);
+  const selectedCount = alertsMonthFilter !== null ? monthCounts[alertsMonthFilter] : monthCounts.reduce((a, b) => a + b, 0);
+  
   const size = 300;
   const cx = size / 2;
   const cy = size / 2;
-  const rOut = 120;
   const rIn = 70;
   
+  const getDynamicOut = (i: number) => {
+    const base = rIn + 24; // minimum thickness for readability
+    const maxExtension = 36; // max extra thickness for the highest volume month
+    return base + (monthCounts[i] / maxCount) * maxExtension;
+  };
+  
   const getPath = (i: number) => {
+    const rOut = getDynamicOut(i);
     const a1 = (i * 30 - 90) * Math.PI / 180;
     const a2 = ((i + 1) * 30 - 90) * Math.PI / 180;
     
@@ -882,12 +903,14 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
   };
 
   const getTextPos = (i: number) => {
+    const rOut = getDynamicOut(i);
     const rMid = (rIn + rOut) / 2;
     const a = ((i + 0.5) * 30 - 90) * Math.PI / 180;
     return { x: cx + rMid * Math.cos(a), y: cy + rMid * Math.sin(a) };
   };
 
   const getKnobPos = (i: number) => {
+    const rOut = getDynamicOut(i);
     const a = ((i + 0.5) * 30 - 90) * Math.PI / 180;
     return {
       x1: cx + (rOut + 4) * Math.cos(a),
@@ -900,21 +923,26 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
   return (
     <Section 
       title="Year At A Glance" 
-      tip="A high-level view of the current year."
-      right={<TextButton>Expand</TextButton>}
+      tip="A high-level view of the current year's ticket volume."
+      right={alertsMonthFilter !== null && <TextButton onClick={() => setAlertsMonthFilter(null)}>Clear Filter</TextButton>}
     >
       <div className="flex items-center justify-center py-4 relative">
         <svg width="100%" height={size} viewBox={`0 0 ${size} ${size}`}>
           {months.map((m, i) => {
             const pos = getTextPos(i);
-            const active = i === currentMonth;
+            const active = alertsMonthFilter !== null ? i === alertsMonthFilter : i === currentMonth;
             
             return (
-              <g key={i}>
+              <g 
+                key={i} 
+                onClick={() => setAlertsMonthFilter(alertsMonthFilter === i ? null : i)}
+                style={{ cursor: "pointer", transition: "opacity 0.2s" }}
+                className="hover:opacity-80"
+              >
                 <path 
                   d={getPath(i)} 
                   fill="var(--strata-ink)" 
-                  fillOpacity={active ? 0.3 : 0.15} 
+                  fillOpacity={active ? 0.4 : (alertsMonthFilter !== null ? 0.05 : 0.15)} 
                   stroke="var(--strata-bg)" 
                   strokeWidth={2} 
                 />
@@ -924,8 +952,8 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
                   textAnchor="middle" 
                   dominantBaseline="central"
                   fill="var(--strata-ink)"
-                  fillOpacity={active ? 0.9 : 0.4}
-                  style={{ fontFamily: FONT_DISPLAY, fontSize: 14, fontWeight: 300 }}
+                  fillOpacity={active ? 1 : (alertsMonthFilter !== null ? 0.3 : 0.5)}
+                  style={{ fontFamily: FONT_DISPLAY, fontSize: 14, fontWeight: 500, pointerEvents: "none" }}
                 >
                   {m}
                 </text>
@@ -935,21 +963,21 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
           
           <text 
             x={cx} 
-            y={cy - 6} 
+            y={cy - 12} 
             textAnchor="middle" 
             fill="var(--strata-ink)"
             style={{ fontFamily: FONT_DISPLAY, fontSize: 32, fontWeight: 300 }}
           >
-            {shortMonths[currentMonth]}
+            {alertsMonthFilter !== null ? shortMonths[currentMonth] : currentYear}
           </text>
           <text 
             x={cx} 
-            y={cy + 18} 
+            y={cy + 16} 
             textAnchor="middle" 
             fill="var(--chip-color)"
-            style={{ fontFamily: FONT_DISPLAY, fontSize: 16, fontWeight: 300, letterSpacing: 1 }}
+            style={{ fontFamily: FONT_DISPLAY, fontSize: 16, fontWeight: 300, letterSpacing: 0.5 }}
           >
-            {currentYear}
+            {selectedCount} tickets
           </text>
           
           <line 
@@ -959,6 +987,7 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
             y2={getKnobPos(currentMonth).y2} 
             stroke="var(--strata-ink)" 
             strokeWidth={2} 
+            style={{ pointerEvents: "none" }}
           />
           <circle 
             cx={getKnobPos(currentMonth).x2} 
@@ -967,6 +996,7 @@ function YearAtAGlance({ asOf }: { asOf: Date }) {
             fill="var(--strata-bg)"
             stroke="var(--strata-ink)" 
             strokeWidth={2}
+            style={{ pointerEvents: "none" }}
           />
         </svg>
       </div>
